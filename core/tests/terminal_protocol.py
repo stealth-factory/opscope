@@ -470,7 +470,7 @@ def underlines(t):
     t.read(0.45)
     assert b"\x1b[4:3m" in t.output
     assert b"\x1b[4:5m" in t.output
-    assert b"\x1b[58;2;255;214;140m" in t.output
+    assert b"\x1b[58;2;255;200;90m" in t.output, "threshold underline lost Classic yellow"
     assert b" stale" in t.output and b" partial" in t.output and b" over" in t.output
 
 
