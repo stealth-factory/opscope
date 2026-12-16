@@ -535,10 +535,30 @@ unit tests, runs the source-contract checks below, and runs the npm packaging
 tests. CI repeats it on Linux and macOS. `cargo build --workspace --bins`
 separately proves all twenty-two executable targets build as binaries.
 
-For interactions that depend on the last frame, test the built binary on a
-pseudo-terminal. Give it an empty home, opt out of analytics and use a
-fixture that works offline. Wait for a visible change before sending the
-next input. A fixed sleep can miss a slow frame on CI.
+#### Test a sequence of interactions
+
+Add a test to [headless.rs](../widgets/tests/headless.rs) and run
+`cargo test -p opscope-widgets --test headless`. The shared
+[Pane](../widgets/tests/support/pane.rs) starts the built binary on a text
+pseudo-terminal with a temporary home, analytics off and an empty search
+path. Choose a case that works offline without external tools.
+
+```rust
+let mut pane = Pane::start(env!("CARGO_BIN_EXE_months"), 100, 24);
+pane.wait_for("shortcut", |s| s.contents().contains("[ctrl-k]cmds"));
+pane.press("ctrl-k");
+pane.wait_for("palette", |s| s.contents().contains("type to filter"));
+pane.type_text("q!test");
+let screen = pane.wait_for("empty list", |s| s.contents().contains("nothing matches"));
+assert!(screen.contents().contains("q!test"));
+```
+
+Wait for a visible change after sending input. A fixed sleep can miss a
+slow frame on CI. `wait_for` applies incoming output to the same grid
+and returns it once the check passes. On timeout it prints the grid.
+`resize(cols, rows)` changes the terminal and grid together. For
+`screen.cell(row, col)`, `pane.click(row, col)` and
+`pane.wheel(row, col, Wheel::Down)`, count from zero at the top left.
 
 Check the screen the reader sees after each step. Core rewrites only changed
 rows, so a search through the output stream can find an old title even

@@ -32,6 +32,10 @@ proc-macro2 = "1"
 # keeps its key order, which means writing a Deserialize by hand -
 # serde_json alone exposes no way to ask for one.
 serde = "1"
+# The interactive test pane needs an isolated home and a persistent grid
+# to interpret cursor moves and changed rows across successive draws.
+tempfile = { version = "3", default-features = false }
+vt100 = { version = "0.18.1", default-features = false }
 
 [[bin]]
 name = "agent-activity"
