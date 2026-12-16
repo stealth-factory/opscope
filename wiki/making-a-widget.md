@@ -535,6 +535,18 @@ unit tests, runs the source-contract checks below, and runs the npm packaging
 tests. CI repeats it on Linux and macOS. `cargo build --workspace --bins`
 separately proves all twenty-two executable targets build as binaries.
 
+For interactions that depend on the last frame, test the built binary on a
+pseudo-terminal. Give it an empty home, opt out of analytics and use a
+fixture that works offline. Wait for a visible change before sending the
+next input. A fixed sleep can miss a slow frame on CI.
+
+Check the screen the reader sees after each step. Core rewrites only changed
+rows, so a search through the output stream can find an old title even
+after it disappeared. On a short pane, move the selection, scroll it out of
+view and back, then check which row is highlighted. Resize the pane and
+click a different row at its new position. That checks the handoff from
+layout to input that a unit test of either helper alone can miss.
+
 ### 8. Smoke-test the built widget
 
 Commands in the repository must use the build-tree launcher; a fresh checkout
