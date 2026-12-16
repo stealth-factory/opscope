@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod canvas;
+pub use canvas::{Canvas, Dot, DotStyle, Segment};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
     /// Bottom-to-top fractions, already transformed to the widget's axis.
@@ -125,9 +128,10 @@ pub struct Plot {
     pub height: usize,
     pub chart: LineChart,
     fill: Option<Fill>,
+    canvas: Option<Box<Canvas>>,
     first_row: usize,
     visible_rows: usize,
-    /// Place the image under terminal text. Line charts only: a solid fill
+    /// Place the image under terminal text. Sparse plots only: a solid fill
     /// would hide the glyphs and fail the contrast rule.
     under_text: bool,
     /// The value range the widget's axis labels name, when it set one.
@@ -260,6 +264,7 @@ impl Plot {
             height,
             chart,
             fill: None,
+            canvas: None,
             first_row: 0,
             visible_rows: height,
             under_text: false,
@@ -288,7 +293,7 @@ impl Plot {
         plot
     }
 
-    /// Draw this line chart under the cell text instead of blanking it.
+    /// Draw a line chart or canvas under the cell text instead of blanking it.
     ///
     /// Pixel mode keeps the glyphs and the selected-row tint. Inside tmux
     /// the blank cells of that rectangle are Unicode placeholders, so the
@@ -951,6 +956,14 @@ impl Plot {
     /// Every colour this plot carries, passed through `f`: how a chart built
     /// in one theme is drawn in another (`theme::recolour`).
     pub fn recoloured(mut self, f: &dyn Fn(&str) -> String) -> Plot {
+        if let Some(canvas) = &mut self.canvas {
+            for line in canvas.backdrop.iter_mut().chain(&mut canvas.segments) {
+                line.colour = f(&line.colour);
+            }
+            for dot in &mut canvas.dots {
+                dot.colour = f(&dot.colour);
+            }
+        }
         for trace in &mut self.chart.traces {
             trace.colour = f(&trace.colour);
         }
@@ -1400,7 +1413,7 @@ const BAND_GAP: usize = 8;
 /// Line charts change along their strokes, so a chart whose traces sit in a
 /// few bands of its height changes in a few rectangles rather than one that
 /// spans them all. Empty when the two are identical or not the same size.
-fn changed_rects(old: &[u8], new: &[u8], img_w: usize) -> Vec<(usize, usize, usize, usize)> {
+fn changed_rects(old: &[u8], new: &[u8], img_w: usize, band_gap: usize) -> Vec<(usize, usize, usize, usize)> {
     if old.len() != new.len() || img_w == 0 || new.len() % (img_w * 4) != 0 {
         return Vec::new();
     }
@@ -1418,7 +1431,7 @@ fn changed_rects(old: &[u8], new: &[u8], img_w: usize) -> Vec<(usize, usize, usi
         let first = a.chunks_exact(4).zip(b.chunks_exact(4)).position(differs).unwrap_or(0);
         let last = img_w - 1 - a.chunks_exact(4).rev().zip(b.chunks_exact(4).rev()).position(differs).unwrap_or(0);
         band = Some(match band {
-            Some((top, bottom, left, right)) if y - bottom <= BAND_GAP => (top, y, left.min(first), right.max(last)),
+            Some((top, bottom, left, right)) if y - bottom <= band_gap => (top, y, left.min(first), right.max(last)),
             Some((top, bottom, left, right)) => {
                 rects.push((left, top, right + 1 - left, bottom + 1 - top));
                 (y, y, first, last)
@@ -1434,8 +1447,8 @@ fn changed_rects(old: &[u8], new: &[u8], img_w: usize) -> Vec<(usize, usize, usi
 
 /// The changed rectangles of a held image and the share of it they cover,
 /// when together they are a small enough part of the image to edit.
-fn edit_rects(old: &[u8], new: &[u8], img_w: usize) -> Option<(Vec<(usize, usize, usize, usize)>, f64)> {
-    let rects = changed_rects(old, new, img_w);
+fn edit_rects(old: &[u8], new: &[u8], img_w: usize, band_gap: usize) -> Option<(Vec<(usize, usize, usize, usize)>, f64)> {
+    let rects = changed_rects(old, new, img_w, band_gap);
     let img_h = new.len() / (img_w * 4).max(1);
     let area: usize = rects.iter().map(|(_, _, w, h)| w * h).sum();
     let share = area as f64 / (img_w * img_h).max(1) as f64;
@@ -1447,7 +1460,7 @@ fn edit_rects(old: &[u8], new: &[u8], img_w: usize) -> Option<(Vec<(usize, usize
 /// Also returns the share of the image the edit covers.
 #[cfg(test)]
 fn rect_edit(old: &[u8], new: &[u8], img_w: usize, slot: usize) -> Option<(String, f64)> {
-    edit_rects(old, new, img_w).map(|(rects, share)| (rect_payload(&rects, new, img_w, slot), share))
+    edit_rects(old, new, img_w, BAND_GAP).map(|(rects, share)| (rect_payload(&rects, new, img_w, slot), share))
 }
 
 /// Frame edits writing `rects` of `new` over the held root frame.
@@ -1716,8 +1729,11 @@ pub(crate) fn compose(
                 .as_ref()
                 .is_none_or(|f| f.rects.iter().all(|r| rgb(&r.colour).is_some()))
             && plot.chart.traces.iter().all(|t| rgb(&t.colour).is_some())
+            && plot.canvas.as_ref().is_none_or(|canvas| canvas.has_rgb())
             && plot.look.colours().all(|c| rgb(c).is_some());
-        let cells = if use_pixels || plot.fill.is_some() {
+        let canvas_rows = plot.canvas.as_ref().filter(|_| !use_pixels)
+            .map(|canvas| canvas.text(&plot, cols));
+        let cells = if use_pixels || plot.fill.is_some() || canvas_rows.is_some() {
             Vec::new()
         } else {
             plot.line_cells()
@@ -1743,6 +1759,8 @@ pub(crate) fn compose(
                 " ".repeat(cols)
             } else if let Some(fill) = &plot.fill {
                 fill.row(row + plot.first_row, cols)
+            } else if let Some(rows) = &canvas_rows {
+                rows[row].clone()
             } else {
                 // A colour is written where it changes, not on every cell:
                 // a filled or ramped chart is one colour a row, and the
@@ -1855,7 +1873,12 @@ pub(crate) fn compose(
                                 .filter(|old| !placeholders
                                     && cached.plot.under_text == next.under_text
                                     && !opaque(&cached.plot, old))
-                                .and_then(|old| edit_rects(old, bytes, img_w))
+                                .and_then(|old| {
+                                    // A canvas gets one rectangle spanning both
+                                    // the old and new positions of a marker.
+                                    let gap = if next.canvas.is_some() { usize::MAX } else { BAND_GAP };
+                                    edit_rects(old, bytes, img_w, gap)
+                                })
                                 .map(|(rects, share)| {
                                     let large = share > SMALL_SHARE;
                                     // A large edit the cap holds is never
@@ -2428,6 +2451,10 @@ fn raster_pixels(plot: &Plot, cols: usize, cell_w: usize, cell_h: usize) -> Vec<
     let full_w = plot.width * cell_w;
     let full_h = plot.height * cell_h;
     let mut pixels = alloc_bytes(w * h * 4);
+    if let Some(canvas) = &plot.canvas {
+        canvas.paint(plot, &mut pixels, w, h, cell_w, cell_h);
+        return pixels;
+    }
     if let Some(sky) = plot.sky {
         paint_sky(&mut pixels, w, h, sky);
         return pixels;
@@ -2826,6 +2853,8 @@ fn frame_edit(
 ) -> Option<String> {
     if prev.fill.is_some()
         || next.fill.is_some()
+        || prev.canvas.is_some()
+        || next.canvas.is_some()
         || prev.x != next.x
         || prev.y != next.y
         || prev.width != next.width
@@ -5183,6 +5212,40 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_beside_a_line_chart_edits_one_rectangle_in_its_own_slot() {
+        let _transport = crate::shm::guard();
+        let _cache = compose_lock();
+        let _frames = FramesOn::new();
+        let line = Plot::new(0, 1, 8, 3, chart(vec![Some(0.2), Some(0.8)]));
+        let plots = |y| {
+            let canvas = Canvas {
+                dots: vec![Dot {
+                    x: 3.5, y, colour: crate::rgb(80, 220, 155), style: DotStyle::Hollow,
+                }],
+                ..Canvas::default()
+            };
+            [line.clone(), Plot::canvas(9, 1, 24, 6, canvas).under_text()]
+        };
+        let old = plots(1.5);
+        let new = plots(4.5);
+        let rows = vec!["         label".to_string(); 8];
+        let (text, _, first) = compose(&rows, &old, 40, 8, true, false, true, false);
+        assert!(text[1].contains("label"));
+        assert_eq!(first.matches("a=T").count(), 2);
+        assert!(first.contains("z=-1"));
+        let (_, before, after) = compose(&rows, &old, 40, 8, true, false, false, false);
+        assert!(before.is_empty() && after.is_empty());
+        let (_, before, edit) = compose(&rows, &new, 40, 8, true, false, false, false);
+        assert!(before.is_empty());
+        assert!(edit.contains(&format!("i={},", image_id(1))));
+        assert!(!edit.contains("a=T") && !edit.contains("a=p"));
+        let mut held = pixels(&old[1]);
+        assert_eq!(apply_rect(&mut held, 24 * CELL_W, &edit), 1);
+        assert_eq!(held, pixels(&new[1]));
+        compose(&rows, &[], 40, 8, true, false, false, false);
+    }
+
+    #[test]
     fn a_changed_rectangle_edits_the_root_frame_and_matches_a_full_raster() {
         let _transport = super::super::shm::guard();
         let _cache = compose_lock();
@@ -5211,7 +5274,7 @@ mod tests {
             let mut held = pixels(&old);
             apply_rect(&mut held, img_w, &after);
             assert_eq!(held, pixels(&new), "the edit leaves exactly the new raster");
-            let rects = changed_rects(&pixels(&old), &pixels(&new), img_w);
+            let rects = changed_rects(&pixels(&old), &pixels(&new), img_w, BAND_GAP);
             let area: usize = rects.iter().map(|(_, _, w, h)| w * h).sum();
             assert!(area * 4 < img_w * new.height * CELL_H, "only the changed part: {rects:?}");
             compose(&rows, &[], 40, 10, true, false, false, false);
@@ -5239,11 +5302,11 @@ mod tests {
         ink(15, 30);
         ink(12, 30 + BAND_GAP);
         assert_eq!(
-            changed_rects(&old, &new, img_w),
+            changed_rects(&old, &new, img_w, BAND_GAP),
             vec![(3, 2, 3, 3), (12, 30, 4, BAND_GAP + 1)],
         );
-        assert!(changed_rects(&old, &old, img_w).is_empty());
-        assert!(changed_rects(&old, &new[4..], img_w).is_empty(), "a size change is no edit");
+        assert!(changed_rects(&old, &old, img_w, BAND_GAP).is_empty());
+        assert!(changed_rects(&old, &new[4..], img_w, BAND_GAP).is_empty(), "a size change is no edit");
         // Spread across the image, the bands add up past the share: no edit.
         let mut busy = old.clone();
         for y in (0..40).step_by(2) {

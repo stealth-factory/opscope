@@ -41,7 +41,10 @@ mod shm;
 mod placeholder;
 
 pub use terminal::{capabilities, graphics_notice, with_text_sizing, Capabilities};
-pub use graphics::{braille, line_col, line_row, Column, LineChart, Plot, Sky, StickyRange, Trace};
+pub use graphics::{
+    braille, line_col, line_row, Canvas, Column, Dot, DotStyle, LineChart, Plot, Segment, Sky,
+    StickyRange, Trace,
+};
 
 pub use dependencies::{
     Dependencies, Dependency, DependencyStatus, Host, LinuxFamily, Platform, Tool,
