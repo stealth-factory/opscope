@@ -149,7 +149,7 @@ uses synchronized updates when supported.
 ## Image transport and lifecycle
 
 No Kitty executable, image conversion command, shared file or system graphics
-library is needed. Line charts use RGBA (`f=32`); a filled plot uses RGB
+library is needed. Line charts and canvases use RGBA (`f=32`). A filled plot uses RGB
 (`f=24`, three quarters of the raw size) when every pixel in its visible crop
 is opaque. Gaps, fractional edges and the meter inset retain alpha. The direct
 path compresses pixels with zlib at level 6 in pure Rust, then base64-encodes
@@ -253,6 +253,9 @@ add up to more than half the image, it is sent whole instead. An image that
 went up as opaque RGB (`f=24`) is not edited in RGBA; it is sent whole. Edits
 need the frame probe's `OK` and are not used inside tmux. A refused edit
 turns them off and sends the image again, the same as a refused slide.
+
+A canvas uses one bounding rectangle for all changed pixels, including the
+place a dot left. The same half-image threshold and upload limit apply.
 
 A whole image for a slot whose size did not change goes at most once every two
 seconds. A change that would need another one sooner is held: nothing is
@@ -405,7 +408,7 @@ stays as it is today.
 The cells are ordinary text, so a scroll or a pane move is expected to keep
 the image. That was not checked by eye.
 
-`Plot::under_text()` is only for line charts. On a direct Kitty session the
+`Plot::under_text()` applies to line charts and canvases. On a direct Kitty session the
 image is placed at `z=-1`: under the glyphs, and above cells that have a
 background colour. A lower z, below `-1073741824`, would also sit under that
 background, so an opaque selected-row tint would cover the stroke. The widget
@@ -432,6 +435,24 @@ This was checked by the PTY fixture, which asserts `z=-1` on the upload and
 that the label cell is not blanked. Kitty, Ghostty and WezTerm were not
 available in the build environment, so the z-index under a tinted cell was
 not watched on a real terminal.
+
+### Canvas
+
+Use `tc::Plot::canvas(x, y, width, height, canvas)` for sparse drawings such
+as maps. Give `tc::Canvas` fractional cell coordinates relative to the top
+left of the plot. Right is positive x and down is positive y. A point at
+`(0.5, 0.5)` sits in the centre of the first cell. Pass colours as `tc::rgb`
+strings. Choose a dim colour for the backdrop.
+
+| Layer in drawing order | Kitty pixels | Text |
+| --- | --- | --- |
+| `backdrop` and then `segments` (each a list of `tc::Segment`) | Antialiased one-pixel lines | Braille dots in the colour of the last segment to touch the cell |
+| `dots` (a list of `tc::Dot`) | Filled disc, ring or diamond with radius one quarter of the cell height | `●`, `○` or `◆` replaces the cell, last dot wins |
+
+Use `tc::DotStyle::{Solid, Hollow, Diamond}` to distinguish points even
+without colour. Keep labels and exact values in ordinary rows. Change dots
+and segments only when their source data changes. Redrawing a moving picture
+on every frame costs bandwidth even with changed rectangles.
 
 ### Dressing a line chart
 

@@ -453,6 +453,8 @@ The chart helpers are worth knowing before drawing anything new: `vbars()` and
 its mirror `vbars_down()` (pair them on a shared scale for a diverging chart),
 `stacked_bar()` for proportions, `meter()` for a gauge, and `skeleton()` for
 the shimmer that stands in for a figure still being fetched.
+`Plot::canvas` draws dots and line segments in fractional cells, with
+[the same geometry in Kitty and text](terminal-rendering.md#canvas).
 
 Braille line charts are not among them. `latency` and `link` each keep their
 own `braille_canvas`, and the two are not the same function: latency's series
