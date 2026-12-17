@@ -18,6 +18,7 @@ The agents this widget reads:
 - Perplexity
 - Devin
 - Droid (Factory)
+- Vercel AI Gateway
 
 ```
 ╺━ AGENT USAGE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸
@@ -1625,6 +1626,29 @@ window to pace against, so neither has a pace.
 | `perplexity_token_env` | `PERPLEXITY_SESSION_TOKEN` | the name of the environment variable to read the cookie from, only when `perplexity_token` is empty; `perplexity_token` wins when both are set |
 
 The credits request is the same one CodexBar makes for its Perplexity provider.
+
+### Vercel AI Gateway team credits and Token Pass
+
+Create an API key under **AI Gateway → API Keys** on the Vercel team you
+want to watch. Set `AI_GATEWAY_API_KEY` or press `,` and enter it in
+`vercel_api_key`. The setting takes precedence. To use a different
+environment variable, set `vercel_api_key_env`. Keep `config.json` private
+with `chmod 600`. The key can also authorize paid model requests.
+
+Discovery adds the `vercel` tab when a key is present. With a fixed agent
+list, include `vercel` in `agents`. Adding it to `exclude_agents` stops
+requests. The widget sends the key only to
+[GET /v1/credits](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#check-credit-balance)
+on `ai-gateway.vercel.sh`. It does not read Vercel CLI credentials or
+query the metered reporting API.
+
+The balance and lifetime spend cover the entire team across keys and
+models. An active [Token Pass](https://vercel.com/docs/ai-gateway/token-pass)
+has a separate balance and reset time. Its remaining credit can exceed
+the current billing cycle's grant, so the tab shows both amounts without
+inferring a percentage spent. An unavailable amount stays unknown even
+when the other one is readable. These balances do not enter local token
+costs or utilization history.
 
 ### Devin asks app.devin.ai with a bearer token and an organization
 
