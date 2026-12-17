@@ -1644,11 +1644,13 @@ query the metered reporting API.
 
 The balance and lifetime spend cover the entire team across keys and
 models. An active [Token Pass](https://vercel.com/docs/ai-gateway/token-pass)
-has a separate balance and reset time. Its remaining credit can exceed
-the current billing cycle's grant, so the tab shows both amounts without
-inferring a percentage spent. An unavailable amount stays unknown even
-when the other one is readable. These balances do not enter local token
-costs or utilization history.
+has a separate balance and reset time. The overview and Vercel tab show
+remaining credit as a percentage of the current cycle's grant. Extra
+credits can take the balance above that grant. The bar disappears then,
+or when the grant is zero or either amount is unknown. The tab still
+shows each available amount. The credits endpoint gives no cycle spend
+or per-model breakdown. These balances stay out of local token costs
+and utilization history.
 
 ### Devin asks app.devin.ai with a bearer token and an organization
 

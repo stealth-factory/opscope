@@ -161,8 +161,17 @@ pub fn summary(d: &Data) -> (String, bool) {
     let mut note = format!("Team balance {}", usd(&credits.balance));
     if reset_passed(credits) {
         note.push_str(" · Token Pass awaiting refresh");
-    } else if let TokenPass::Active { remaining, .. } = &credits.pass {
-        note.push_str(&format!(" · Token Pass left {}", available(remaining)));
+    } else if let TokenPass::Active {
+        remaining,
+        resets_at,
+        ..
+    } = &credits.pass
+    {
+        note.push_str(&format!(
+            " · Token Pass left {} · resets {}",
+            available(remaining),
+            resets_at.with_timezone(&chrono::Local).format("%Y-%m-%d")
+        ));
     }
     if !d.why.is_empty() {
         note = format!("Cached {} ago · {} · {note}", ago(d.at), d.why);
@@ -170,7 +179,62 @@ pub fn summary(d: &Data) -> (String, bool) {
     (note, !d.why.is_empty())
 }
 
-pub fn tab(d: &Data, w: usize, p: &Palette) -> Vec<String> {
+// Remaining includes every active credit. It can exceed this cycle's grant,
+// and the difference between the two amounts is never a spend reading.
+pub fn push_meter(
+    rows: &mut Vec<String>,
+    plots: &mut Vec<tc::Plot>,
+    d: &Data,
+    w: usize,
+    p: &Palette,
+) {
+    let Some(c) = &d.credits else { return };
+    let TokenPass::Active {
+        granted: Some(grant),
+        remaining: Some(left),
+        ..
+    } = &c.pass
+    else {
+        return;
+    };
+    let (Ok(grant), Ok(left)) = (grant.parse::<f64>(), left.parse::<f64>()) else {
+        return;
+    };
+    if reset_passed(c) || !grant.is_finite() || grant <= 0.0 || left > grant {
+        return;
+    }
+    let fraction = left / grant;
+    let percent = match fraction {
+        n if n > 0.0 && n < 0.01 => "<1".to_owned(),
+        n if n > 0.99 && n < 1.0 => ">99".to_owned(),
+        n => format!("{:.0}", n * 100.0),
+    };
+    let label = format!("   {percent}% left ");
+    let room = w.saturating_sub(label.len() + 1);
+    if room < 3 {
+        return;
+    }
+    let mut line = vec![(p.txt.clone(), label)];
+    line.extend(crate::paced_bar_with_plot(
+        plots,
+        rows.len(),
+        &line,
+        fraction,
+        None,
+        room,
+        crate::agent_hue("vercel"),
+        p,
+    ));
+    let refs: Vec<_> = line.iter().map(|(c, t)| (c.as_str(), t.clone())).collect();
+    rows.push(tc::seg(&refs, w - 1));
+}
+
+#[cfg(test)]
+fn tab(d: &Data, w: usize, p: &Palette) -> Vec<String> {
+    tab_with_plots(d, w, p, &mut Vec::new())
+}
+
+pub fn tab_with_plots(d: &Data, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>) -> Vec<String> {
     let mut rows = Vec::new();
     let mut line = |colour: &str, text: &str| {
         let width = w.saturating_sub(3).max(1);
@@ -225,6 +289,7 @@ pub fn tab(d: &Data, w: usize, p: &Palette) -> Vec<String> {
                             .format("%Y-%m-%d %H:%M %:z")
                     ),
                 );
+                push_meter(&mut rows, plots, d, w, p);
             }
         }
     }
@@ -305,6 +370,64 @@ mod tests {
     }
 
     #[test]
+    fn pass_meter_shows_credit_left_in_both_views() {
+        let mut cfg = config();
+        cfg.agents = vec!["vercel".into()];
+        let tabs = crate::visible_agents(&crate::detect_agents(&cfg), &cfg);
+        let mut state = crate::vendors::State::default();
+        let mut body = credits();
+        body["token_pass"]["remaining"] = json!("3.75");
+        state.vercel = read_with(&mut Caches::default(), &cfg, true, |_| Ok(body.to_string()));
+        for name in &tabs {
+            for width in 12..=100 {
+                let mut plots = Vec::new();
+                let rows = crate::vendors::tab_body_with_plots(
+                    name,
+                    &state,
+                    width,
+                    12,
+                    &cfg,
+                    &palette(),
+                    &tabs,
+                    &mut plots,
+                );
+                assert!(rows.iter().all(|row| tc::display_width(row) < width));
+                if width >= 20 {
+                    assert_eq!(plots.len(), 1);
+                    assert!(rows[plots[0].y].contains("25% left"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass_meter_distinguishes_empty_full_and_unknown() {
+        let mut body = credits();
+        for (grant, left, label) in [
+            (json!("15"), json!("0"), Some("0% left")),
+            (json!("15"), json!("0.01"), Some("<1% left")),
+            (json!("15"), json!("14.99"), Some(">99% left")),
+            (json!("15"), json!("15"), Some("100% left")),
+            (json!("15"), json!("21"), None),
+            (json!("0"), json!("0"), None),
+            (json!(null), json!("1"), None),
+            (json!("15"), json!(null), None),
+        ] {
+            body["token_pass"]["granted"] = grant;
+            body["token_pass"]["remaining"] = left;
+            let d = read_with(&mut Caches::default(), &config(), true, |_| {
+                Ok(body.to_string())
+            });
+            let mut plots = Vec::new();
+            let text = tab_with_plots(&d, 80, &palette(), &mut plots).join(" ");
+            assert_eq!(plots.len(), usize::from(label.is_some()));
+            if let Some(label) = label {
+                assert!(text.contains(label), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn team_and_pass_are_independent_and_all_rows_fit() {
         let mut caches = Caches::default();
         let d = read_with(&mut caches, &config(), true, |_| Ok(credits().to_string()));
@@ -314,13 +437,9 @@ mod tests {
             assert!(wide.contains(reading), "{wide}");
         }
         assert!(!wide.contains('%'));
-        assert_eq!(
-            summary(&d),
-            (
-                "Team balance -$0.001 · Token Pass left $21.04".into(),
-                false
-            )
-        );
+        let (note, warn) = summary(&d);
+        assert!(!warn);
+        assert!(note.starts_with("Team balance -$0.001 · Token Pass left $21.04 · resets 2099-"));
         for width in 12..=120 {
             let rows = tab(&d, width, &p);
             assert!(rows.iter().all(|row| tc::display_width(row) < width));

@@ -69,7 +69,8 @@ for the org - unless agent_usage.devin_cli_credentials is false. Nothing
 is read from a browser.
 
 Vercel AI Gateway shows the team's regular balance, lifetime spend and
-separate Token Pass credit and reset time. Set agent_usage.vercel_api_key
+separate Token Pass credit and reset time. The bar shows credit left
+relative to the cycle grant. Set agent_usage.vercel_api_key
 or AI_GATEWAY_API_KEY (renamed by agent_usage.vercel_api_key_env).
 The setting wins. Only the selected vercel provider sends the key to
 ai-gateway.vercel.sh. No metered reporting queries are made.
