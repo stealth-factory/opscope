@@ -1012,10 +1012,10 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
             let inline = amounts.as_ref().is_some_and(|s| bar_room >= s.len() + 8);
             let reserved = amounts.as_ref().filter(|_| inline).map_or(0, String::len);
             let pct = pct_text(lane.pct);
-            let mandatory = label_w + 1 + pct.len() + 2 * usize::from(any_stale);
-            let indent = w.saturating_sub(mandatory + 2).min(3);
-            let room = w.saturating_sub(1 + mandatory + indent + reserved);
-            let mut line = vec![(p.dim.clone(), format!("{}{} ", " ".repeat(indent), tc::pad(&lane.label, label_w)))];
+            let suffix = pct.len() + 2 * usize::from(any_stale) + reserved;
+            let prefix = quota_prefix(&mut rows, &lane.label, label_w, 3, suffix, w, p);
+            let room = w.saturating_sub(1 + tc::display_width(&prefix) + suffix);
+            let mut line = vec![(p.dim.clone(), prefix)];
             let bar = (bar_room - reserved).min(room);
             if bar > 0 {
                 line.extend(paced_bar_with_plot(plots, rows.len(), &line, used,
@@ -2533,6 +2533,21 @@ mod tests {
                 assert!(row.chars().count() <= w - 1, "{} wide at {w}: {row:?}", row.chars().count());
             }
         }
+    }
+
+    #[test]
+    fn narrow_summary_keeps_the_over_cap_percentage_stale_marker_and_plot_together() {
+        let mut s = State {
+            cursor: crate::cursor::Data::over_cap_fixture(),
+            ..State::default()
+        };
+        s.cursor.spacexsi = Spacexsi::Alone;
+        let mut plots = Vec::new();
+        let rows = plain(&summary_with_plots(&s, 26, &palette(), &["cursor"], &mut plots));
+        let label = rows.iter().position(|r| r.contains("additional usage")).unwrap();
+        let reading = &rows[label + 1];
+        assert!(reading.contains('*') && reading.contains("1000000%"), "{}", rows.join("\n"));
+        assert!(plots.iter().any(|plot| plot.y == label + 1));
     }
 
     #[test]

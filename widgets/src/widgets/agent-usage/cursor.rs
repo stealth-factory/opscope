@@ -1271,7 +1271,7 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
                 apart: false,
                 ..Lane::default()
             };
-            rows.push(report_bar(&lane, LIMIT_LABEL, label_w, w, p, plots, rows.len()));
+            push_report_bar(&mut rows, &lane, w, p, plots);
             let mut parts: Vec<(String, String)> = vec![
                 (p.txt.clone(), money(*used)),
                 (p.dim.clone(), " of ".into()),
@@ -1327,27 +1327,23 @@ fn report_label_w() -> usize {
     [POOL_LABEL, PREPAID_LABEL, LIMIT_LABEL].iter().map(|l| l.chars().count()).max().unwrap()
 }
 
-/// A bar under a figure in the extra-usage report, named the way `[+]`
-/// names the same bar, so the tab and the summary share one vocabulary and
-/// a bar can be read without the row above it. Then the percentage, and the
-/// pace where the lane has a clock to pace against.
-fn report_bar(lane: &Lane, label: &str, label_w: usize, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>, row: usize) -> String {
+/// The additional usage meter and its pace, where the lane has a clock.
+fn push_report_bar(rows: &mut Vec<String>, lane: &Lane, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>) {
     let hue = agent_hue("spacexsi").unwrap();
     // The same sizing as the pool row: the percentage is the reading and
     // keeps its cells; the pace stands down whole when it does not fit, and
     // the bar takes what is left, down to a single cell.
     let pct = pct_text(lane.pct);
-    // Give up one indent cell before cutting a percentage at 26 columns.
-    let indent = w.saturating_sub(label_w + pct.len() + 3).min(2);
-    let lead_w = indent + label_w + 1;
+    let prefix = quota_prefix(rows, LIMIT_LABEL, report_label_w(), 2, pct.len(), w, p);
+    let lead_w = tc::display_width(&prefix);
     let pace = lane
         .window_secs
         .map(|_| pace_cell(lead(lane.pct, lane.window_secs, lane.reset), pace_guessed(false, false, lane.reset), p))
         .filter(|(_, t)| lead_w + 3 + pct.chars().count() + t.chars().count() <= w.saturating_sub(1));
     let tail = pct.chars().count() + pace.as_ref().map(|(_, t)| t.chars().count()).unwrap_or(0);
     let bar_w = w.saturating_sub(1).saturating_sub(lead_w + tail).max(1);
-    let mut line: Vec<(String, String)> = vec![(p.dim.clone(), format!("{}{} ", " ".repeat(indent), tc::pad(label, label_w)))];
-    line.extend(paced_bar_with_plot(plots, row, &line,
+    let mut line = vec![(p.dim.clone(), prefix)];
+    line.extend(paced_bar_with_plot(plots, rows.len(), &line,
         (lane.pct / 100.0).clamp(0.0, 1.0),
         elapsed_of(lane.window_secs, lane.reset),
         bar_w,
@@ -1358,7 +1354,7 @@ fn report_bar(lane: &Lane, label: &str, label_w: usize, w: usize, p: &Palette, p
     if let Some(pace) = pace {
         line.push(pace);
     }
-    seg_owned(&line, w)
+    rows.push(seg_owned(&line, w));
 }
 
 /// A row from owned pairs.
@@ -4783,6 +4779,16 @@ mod tests {
     }
 
     #[test]
+    fn narrow_report_keeps_the_over_cap_percentage_and_plot_together() {
+        let mut plots = Vec::new();
+        let rows = cursor_quota_with_plots(&Data::over_cap_fixture(), 26, &palette(), &mut plots);
+        let rows: Vec<_> = rows.iter().map(|r| strip(r)).collect();
+        let label = rows.iter().position(|r| r.contains("additional usage")).unwrap();
+        assert!(rows[label + 1].contains("1000000%"), "{}", rows.join("\n"));
+        assert!(plots.iter().any(|plot| plot.y == label + 1));
+    }
+
+    #[test]
     fn the_report_bars_keep_their_percentage_on_narrow_panes() {
         // Review: the report bars kept an eight-cell floor and clipped
         // their own percentage at 26 to 40 columns.
@@ -4878,6 +4884,17 @@ impl Data {
         prepaid["availableCents"] = available.into();
         prepaid["spentThisMonthCents"] = monthly.into();
         self
+    }
+
+    // The cap was lowered to $1 after $10,000 of additional usage.
+    pub fn over_cap_fixture() -> Data {
+        let mut d = Self::unified_fixture(true).with_prepaid(2_000_000, 1_000_000, 1_000_000);
+        d.live.as_mut().unwrap()["spendLimitUsage"] = serde_json::json!({
+            "individualLimit": 100, "individualRemaining": 0, "limitType": "user"
+        });
+        d.hard = Some(serde_json::json!({"hardLimit": 1}));
+        d.live_kept = Some(crate::shared::Kept { at: now() - 600.0, why: "the request timed out".into() });
+        d
     }
 
     pub fn own_plan_fixture() -> Data {

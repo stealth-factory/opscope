@@ -692,6 +692,22 @@ fn lead(pct_used: f64, window_secs: Option<f64>, reset_ts: Option<f64>) -> Optio
     Some(elapsed - pct_used)
 }
 
+/// Leave a cell for the meter and keep the whole reading, even when a
+/// lowered cap makes the percentage unusually wide. Emit a wrapped label
+/// before the caller records the meter's plot row.
+fn quota_prefix(
+    rows: &mut Vec<String>, label: &str, label_w: usize, indent: usize,
+    suffix_w: usize, w: usize, p: &Palette,
+) -> String {
+    let room = w.saturating_sub(1 + suffix_w + 1);
+    if room < label_w + 1 {
+        rows.push(tc::seg(&[(&p.dim, format!("{}{label}", " ".repeat(indent)))], w - 1));
+        return " ".repeat(indent.min(room));
+    }
+    let pad = indent.min(room - label_w - 1);
+    format!("{}{} ", " ".repeat(pad), tc::pad(label, label_w))
+}
+
 /// A percentage with enough precision to prove it is not a placeholder.
 ///
 /// Every Antigravity lane rounded to "0%" - which is what an empty section
