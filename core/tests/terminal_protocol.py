@@ -38,6 +38,8 @@ class Terminal:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
         env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") and k not in ("TMUX", "TMUX_PANE")}
         env.update(TERM="xterm-kitty", OPSCOPE_GRAPHICS=mode)
+        # Keep colour and graphics deterministic even in a NO_COLOR shell.
+        env.update(OPSCOPE_THEME="classic")
         env.update(extra or {})
         env.update(extra_env or {})
         self.proc = subprocess.Popen([str(BINARY)], stdin=slave, stdout=slave,
@@ -46,6 +48,7 @@ class Terminal:
         self.output = b""
         self.reply = reply
         self.answered = 0
+        self.theme_answered = 0
         self.image_reply = image_reply
         self.ack_commands = 0
         self.chunk_reply = None
@@ -65,6 +68,13 @@ class Terminal:
             if not data:
                 break
             self.output += data
+            # Keyboard asks for the terminal palette before the graphics
+            # handshake. End that query with DA so startup does not spend
+            # the whole test window waiting for the palette timeout.
+            themes = self.output.count(b"\x1b]4;15;?\x1b\\\x1b[c")
+            if themes > self.theme_answered:
+                self.theme_answered = themes
+                self.send(b"\x1b[?62;c")
             self.acknowledge_images()
             count = self.output.count(b"\x1b[?2026$p")
             if count > self.answered and self.reply != "silent":
@@ -119,6 +129,14 @@ class Terminal:
 
     def images(self):
         return [(keys, payload) for keys, payload in self.commands() if keys.get(b"a") == b"T"]
+
+    def raster_at(self, cell_w, cell_h):
+        images = self.images()
+        if not images:
+            return False
+        keys = images[-1][0]
+        return (int(keys[b"s"]) == int(keys[b"c"]) * cell_w
+                and int(keys[b"v"]) == int(keys[b"r"]) * cell_h)
 
     def probe_id(self):
         # The startup compose is a 1x1 frame, distinct from a chart column.
@@ -274,12 +292,15 @@ def scroll_clears_previous_image_region():
                 t.read(0.3)
                 t.send(f"\x1b[6;{cell_h};{cell_w}t".encode())
                 t.send(b"\x1b_Gi=2147483645;" + (b"OK" if shared else b"EBADF") + b"\x1b\\")
+                # A late HiDPI upload otherwise looks like the first scroll.
                 t.read(0.2)
+                assert wait_for(t, lambda: t.raster_at(cell_w, cell_h), 2), "initial raster size was not applied"
                 for key in (b"\x1b[B", b"\x1b[A") * 3:
                     old = t.images()[-1][0]
                     start = len(t.commands())
+                    count = len(t.images())
                     t.send(key)
-                    t.read(0.2)
+                    assert wait_for(t, lambda: len(t.images()) > count, 2), "scroll did not redraw"
                     added = t.commands()[start:]
                     upload = next(i for i, (k, _) in enumerate(added) if k.get(b"a") == b"T")
                     new = added[upload][0]
@@ -383,7 +404,7 @@ def filled_graphics(t):
     t.read()
     added = t.images()[count:]
     # The meter and the state distribution are text in every mode (OPS-203).
-    assert len(added) == 4, "bars, calendar and solid tile did not reach the compositor"
+    assert len(added) == 5, "expected two bar plots, calendar, solid tile and canvas"
     formats = []
     for n, (keys, payload) in enumerate(added):
         assert keys[b"m"] == b"0", "small gallery fixture unexpectedly chunked"
@@ -408,7 +429,7 @@ def filled_graphics(t):
             f"{width} {height} {ext}".encode(),
         )
     assert formats[:3] == [b"32", b"32", b"32"], "gaps and partial bars keep alpha"
-    assert formats[-1:] == [b"24"], "the fully opaque tile is sent as RGB"
+    assert formats[3:] == [b"24", b"32"], "the opaque tile is RGB and the canvas keeps alpha"
     text = t.output.decode(errors="replace")
     # 37.5% of twenty cells is seven and a half: the half is one partial block.
     assert "▌" in text, "the meter lost its partial cell"
@@ -416,6 +437,13 @@ def filled_graphics(t):
     count = len(t.images())
     t.read()
     assert len(t.images()) == count, "unchanged figures retransmitted"
+    start = len(t.commands())
+    t.send(b"v")
+    t.read()
+    edits = [k for k, _ in t.commands()[start:] if k.get(b"a") == b"f"]
+    assert len(edits) == 1 and edits[0][b"i"] == added[-1][0][b"i"]
+    assert edits[0][b"r"] == b"1" and int(edits[0][b"s"]) < int(added[-1][0][b"s"])
+    assert len(t.images()) == count, "moving a dot uploaded the whole canvas"
     t.send(b"c")
     t.read()
     assert t.commands()[-1][0].get(b"a") == b"d"
@@ -426,7 +454,7 @@ def filled_text(t):
     t.read()
     assert not t.images()
     text = t.output.decode(errors="replace")
-    assert all(glyph in text for glyph in "█┃")
+    assert all(glyph in text for glyph in "█┃●○◆")
     assert "\x1b[48;2;10;12;18m\x1b[38;2;238;244;252m┃\x1b[49m" in text
 
 
@@ -442,7 +470,7 @@ def underlines(t):
     t.read(0.45)
     assert b"\x1b[4:3m" in t.output
     assert b"\x1b[4:5m" in t.output
-    assert b"\x1b[58;2;255;214;140m" in t.output
+    assert b"\x1b[58;2;255;200;90m" in t.output, "threshold underline lost Classic yellow"
     assert b" stale" in t.output and b" partial" in t.output and b" over" in t.output
 
 
@@ -612,9 +640,7 @@ def lost_startup_cell_reply_does_not_block_resize(t):
     for _ in range(3):
         t.send(b"\x1b[6;40;20t")
         t.read(0.2)
-    keys = t.images()[-1][0]
-    assert int(keys[b"s"]) == int(keys[b"c"]) * 20, "lost startup reply blocked the resize report"
-    assert int(keys[b"v"]) == int(keys[b"r"]) * 40
+    assert wait_for(t, lambda: t.raster_at(20, 40), 2), "lost startup reply blocked the resize report"
     cell_queries_stay_outside_images(t.output)
 
 
@@ -1130,6 +1156,8 @@ if __name__ == "__main__":
     print("PASS placeholder passthrough off stays text")
     run_tmux("basic", tmux_basic_is_braille, "kitty(0.27.1)")
     print("PASS placeholder old kitty stays text")
+    run("auto", "kitty", filled_text, {"HERDR_ENV": "1"})
+    print("PASS herdr text gallery")
     run("kitty", "kitty", herdr_direct, {"HERDR_ENV": "1"})  # auto is text under Herdr (OPS-199)
     print("PASS herdr direct")
     run_tmux("silent", tmux_text, None)

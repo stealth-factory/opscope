@@ -10,6 +10,7 @@ fn main() {
     let mut hidden = false;
     let mut scroll = 0;
     let mut gallery = false;
+    let mut shifted = false;
     let mut moving_meter = false;
     let mut tick = 0_u64;
     let mut selected = 0_usize;
@@ -35,6 +36,7 @@ fn main() {
                     selected = selected.saturating_sub(1);
                 }
                 "g" => gallery = !gallery,
+                "v" => shifted = !shifted,
                 "m" => moving_meter = !moving_meter,
                 "n" => {
                     tc::notify("Pomodoro", "Focus elapsed");
@@ -187,6 +189,32 @@ fn main() {
                         &[vec![Some((green.clone(), 4)); 48]],
                         &grey,
                     ),
+                    tc::Plot::canvas(26, 9, 24, 6, tc::Canvas {
+                        backdrop: vec![tc::Segment {
+                            from: (0.5, 2.5),
+                            to: (23.5, 3.5),
+                            colour: grey.clone(),
+                        }],
+                        segments: vec![tc::Segment {
+                            from: (2.5, 4.5),
+                            to: (21.5, 1.5),
+                            colour: blue.clone(),
+                        }],
+                        dots: vec![
+                            tc::Dot {
+                                x: if shifted { 12.5 } else { 11.5 },
+                                y: 1.5,
+                                colour: green.clone(),
+                                style: tc::DotStyle::Solid,
+                            },
+                            tc::Dot {
+                                x: 6.5, y: 1.5, colour: blue.clone(), style: tc::DotStyle::Hollow,
+                            },
+                            tc::Dot {
+                                x: 17.5, y: 4.5, colour: green.clone(), style: tc::DotStyle::Diamond,
+                            },
+                        ],
+                    }),
                 ]
                 .into_iter()
                 .filter_map(|p| p.in_viewport(scroll, 1, h.saturating_sub(2))),
