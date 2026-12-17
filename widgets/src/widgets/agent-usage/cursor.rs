@@ -86,15 +86,11 @@ const SAND_TTL: f64 = 900.0;
 /// out the part a reader most needs: that it is one allowance, by the week.
 pub const POOL_LABEL: &str = "weekly pool";
 
-/// The prepaid balance's bar: what has been drawn from it against what was
-/// paid in. X calls the same balance "Additional usage credits".
-const PREPAID_LABEL: &str = "prepaid credits";
-
-/// This month's additional usage against the monthly limit set on
-/// cursor.com - its "Monthly additional usage limit". The summary adds the
-/// limit's size, since a percentage of an unnamed ceiling is not a number
-/// anyone can act on.
-const LIMIT_LABEL: &str = "usage limit";
+// Keep the history keys independent of the display labels.
+pub const PREPAID_POOL: &str = "prepaid";
+pub const ADDITIONAL_POOL: &str = "usage_limit";
+const PREPAID_LABEL: &str = "credit balance";
+const LIMIT_LABEL: &str = "additional usage";
 
 /// What GetHardLimit answers when no limit is set: INT32_MAX dollars.
 ///
@@ -762,9 +758,8 @@ fn additional_state_from(d: &Data, live: &serde_json::Value) -> (ExtraState, boo
     (state, from_prepaid)
 }
 
-/// The prepaid balance as a lane: spent against paid, labelled with what
-/// was paid. Nothing where the account is not on prepaid billing or has
-/// paid nothing in - a percentage of nought is not a reading.
+/// Keep spent and funded amounts for history. The live views show the
+/// available balance directly, since funding is cumulative across top-ups.
 fn credits_lane(d: &Data) -> Option<Lane> {
     let prepaid = d.prepaid.as_ref()?;
     let paid = loose(&prepaid["fundedCents"]).filter(|v| *v > 0.0)?;
@@ -778,7 +773,7 @@ fn credits_lane(d: &Data) -> Option<Lane> {
         stale: false,
         projected: false,
         apart: false,
-        pool_key: "prepaid".into(),
+        pool_key: PREPAID_POOL.into(),
         unit: usd(),
         role: PoolRole::Balance,
         used: Some((paid - left) / 100.0),
@@ -822,7 +817,7 @@ pub fn history_lanes(d: &Data) -> Vec<Lane> {
             (Some(s), Some(e)) if e > s => Some((e - s) / 1000.0),
             _ => None,
         };
-        (LIMIT_LABEL, "usage_limit", secs, end.map(|e| e / 1000.0))
+        (LIMIT_LABEL, ADDITIONAL_POOL, secs, end.map(|e| e / 1000.0))
     } else {
         let (secs, reset) = cycle_of(live);
         ("extra", "extra", secs, reset)
@@ -941,7 +936,7 @@ fn spacexsi_quota_with_plots(
     }
     let base = agent_hue("spacexsi").unwrap();
     let label = POOL_LABEL;
-    let label_w = report_label_w();
+    let label_w = report_label_w().min(w.saturating_sub(11)).max(label.len());
     // The bar takes whatever the row has left once the label, the
     // percentage and the pace are placed, so it runs to the pane's edge.
     // At the narrowest the bar shrinks to a few cells rather than push the
@@ -1089,10 +1084,9 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
     let window = if window.chars().count() <= room { window } else { String::new() };
     let mut rows = vec![tc::seg(&[(p.lbl.as_str(), head.into()), (p.dim.as_str(), window)], w - 1)];
     let label_w = report_label_w();
-    // Each bar leads its block, and what it is a bar of - the dollars, and
-    // the rule that refills them - sits under it, indented to the bar.
+    // Align balances and monthly spend with the start of the quota bars.
     let indent = " ".repeat(label_w + 3);
-    let detail = |parts: Vec<(String, String)>, tails: Vec<String>| -> Vec<String> {
+    let detail_rows = |label: Option<&str>, parts: Vec<(String, String)>, tails: Vec<String>| -> Vec<String> {
         // The figures are the reading, so they keep the row: where the
         // bar's column leaves too little room for them, they move left
         // to a short indent rather than be cut, and where even that is too
@@ -1123,30 +1117,37 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
                 lines.last_mut().unwrap().push((p.dim.clone(), tail));
             }
         }
-        lines
-            .into_iter()
-            .map(|parts| {
-                let mut line: Vec<(String, String)> = vec![(p.dim.clone(), lead.clone())];
-                line.extend(parts);
-                seg_owned(&line, w)
-            })
-            .collect()
+        let mut rows = Vec::new();
+        let mut prefix = lead.clone();
+        if let Some(label) = label {
+            if lead == indent {
+                prefix = format!("  {} ", tc::pad(label, label_w));
+            } else {
+                rows.push(seg_owned(&[(p.dim.clone(), format!("  {label}"))], w));
+            }
+        }
+        for parts in lines {
+            let mut line = vec![(p.dim.clone(), prefix)];
+            line.extend(parts);
+            rows.push(seg_owned(&line, w));
+            prefix = lead.clone();
+        }
+        rows
     };
+    let detail = |parts, tails| detail_rows(None, parts, tails);
     let prepaid = d.prepaid.as_ref();
     let left = prepaid.and_then(|v| loose(&v["availableCents"]));
     let on_prepaid = prepaid.is_some_and(|v| left.is_some() || text(v, "billingMode").contains("PREPAID"));
     let top = prepaid.map(|v| &v["autoTopUp"]);
     let topping = top.is_some_and(|t| t["enabled"].as_bool() == Some(true));
 
-    // Prepaid credits: the bar, then the balance, the refill rule, and the
+    // Prepaid credits: the available balance, the refill rule, and the
     // refills themselves - only for an account that has paid something in.
     // One that never has is not using them, and a block of zeros would read
     // as a balance it has run down.
-    let credit_lane = if on_prepaid { credits_lane(d) } else { None };
-    if let Some(lane) = credit_lane {
-        rows.push(report_bar(&lane, PREPAID_LABEL, label_w, w, p, plots, rows.len()));
+    let paid = prepaid.and_then(|v| loose(&v["fundedCents"])).filter(|v| *v > 0.0);
+    if let Some(paid) = paid.filter(|_| on_prepaid) {
         let left = left.unwrap_or(0.0);
-        let paid = prepaid.and_then(|v| loose(&v["fundedCents"])).filter(|v| *v > 0.0);
         let mut parts: Vec<(String, String)> = vec![
             (p.txt.clone(), money(left)),
             (p.dim.clone(), " left".into()),
@@ -1157,14 +1158,11 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
         }
         // What was paid in, then what has been drawn - the subtraction of
         // two figures - are the parts a narrow pane stands down, whole.
-        let mut tails: Vec<String> = Vec::new();
-        if let Some(paid) = paid {
-            tails.push(format!(" of {} paid", money(paid)));
-            if paid >= left {
-                tails.push(format!(" · {} used", money(paid - left)));
-            }
+        let mut tails = vec![format!(" of {} paid", money(paid))];
+        if paid >= left {
+            tails.push(format!(" · {} used", money(paid - left)));
         }
-        rows.extend(detail(parts, tails));
+        rows.extend(detail_rows(Some(PREPAID_LABEL), parts, tails));
         // The rule that refills the balance, and whether it can run.
         let mut parts: Vec<(String, String)> = vec![(p.dim.clone(), "auto top-up ".into())];
         let mut tails: Vec<String> = Vec::new();
@@ -1250,13 +1248,7 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
         }
     } else if prepaid.is_none() {
         // The call failed, which is not the same as nothing paid in.
-        rows.push(tc::seg(
-            &[
-                (p.dim.as_str(), format!("  {} ", tc::pad(PREPAID_LABEL, label_w))),
-                (p.warn.as_str(), "not reported".into()),
-            ],
-            w - 1,
-        ));
+        rows.extend(detail_rows(Some(PREPAID_LABEL), vec![(p.warn.clone(), "not reported".into())], Vec::new()));
     }
 
     // The monthly limit: a bar only where a limit is set, since a bar needs
@@ -1306,14 +1298,14 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
         // No limit set and nothing spent: the account is not using it.
         ExtraState::Unlimited { used } | ExtraState::Disabled { used } if *used <= 0.0 => {}
         ExtraState::Unlimited { used } => {
-            rows.push(tc::seg(&[(p.dim.as_str(), format!("  {} ", tc::pad(LIMIT_LABEL, label_w))), (p.dim.as_str(), "no limit set".into())], w - 1));
+            rows.extend(detail_rows(Some(LIMIT_LABEL), vec![(p.dim.clone(), "no limit set".into())], Vec::new()));
             rows.extend(detail(
                 vec![(p.txt.clone(), money(*used)), (p.dim.clone(), " this month".into())],
                 when.into_iter().collect(),
             ));
         }
         ExtraState::Disabled { used } => {
-            rows.push(tc::seg(&[(p.dim.as_str(), format!("  {} ", tc::pad(LIMIT_LABEL, label_w))), (p.dim.as_str(), "disabled".into())], w - 1));
+            rows.extend(detail_rows(Some(LIMIT_LABEL), vec![(p.dim.clone(), "disabled".into())], Vec::new()));
             if *used > 0.0 {
                 rows.extend(detail(
                     vec![(p.txt.clone(), money(*used)), (p.dim.clone(), " this month, before it was disabled".into())],
@@ -1322,14 +1314,8 @@ fn extra_report(d: &Data, live: &serde_json::Value, w: usize, p: &Palette, plots
             }
         }
         ExtraState::NotReported { keys } => {
-            let mut line: Vec<(String, String)> = vec![
-                (p.dim.clone(), format!("  {} ", tc::pad(LIMIT_LABEL, label_w))),
-                (p.warn.clone(), "not reported".into()),
-            ];
-            if !keys.is_empty() {
-                line.push((p.dim.clone(), format!(" · keys: {}", keys.join(", "))));
-            }
-            rows.push(seg_owned(&line, w));
+            let tails = if keys.is_empty() { Vec::new() } else { vec![format!(" · keys: {}", keys.join(", "))] };
+            rows.extend(detail_rows(Some(LIMIT_LABEL), vec![(p.warn.clone(), "not reported".into())], tails));
         }
     }
     rows
@@ -1351,14 +1337,16 @@ fn report_bar(lane: &Lane, label: &str, label_w: usize, w: usize, p: &Palette, p
     // keeps its cells; the pace stands down whole when it does not fit, and
     // the bar takes what is left, down to a single cell.
     let pct = pct_text(lane.pct);
-    let lead_w = 2 + label_w + 1;
+    // Give up one indent cell before cutting a percentage at 26 columns.
+    let indent = w.saturating_sub(label_w + pct.len() + 3).min(2);
+    let lead_w = indent + label_w + 1;
     let pace = lane
         .window_secs
         .map(|_| pace_cell(lead(lane.pct, lane.window_secs, lane.reset), pace_guessed(false, false, lane.reset), p))
         .filter(|(_, t)| lead_w + 3 + pct.chars().count() + t.chars().count() <= w.saturating_sub(1));
     let tail = pct.chars().count() + pace.as_ref().map(|(_, t)| t.chars().count()).unwrap_or(0);
     let bar_w = w.saturating_sub(1).saturating_sub(lead_w + tail).max(1);
-    let mut line: Vec<(String, String)> = vec![(p.dim.clone(), format!("  {} ", tc::pad(label, label_w)))];
+    let mut line: Vec<(String, String)> = vec![(p.dim.clone(), format!("{}{} ", " ".repeat(indent), tc::pad(label, label_w)))];
     line.extend(paced_bar_with_plot(plots, row, &line,
         (lane.pct / 100.0).clamp(0.0, 1.0),
         elapsed_of(lane.window_secs, lane.reset),
@@ -1798,7 +1786,7 @@ fn event_report(
 /// The charged requests in the events report, for the history: against
 /// the unified plan's usage limit, or the own plan's extra usage.
 pub fn history_charges(d: &Data) -> Vec<crate::history::overage::Charge> {
-    let pool = if unified(d) { "usage_limit" } else { "extra" };
+    let pool = if unified(d) { ADDITIONAL_POOL } else { "extra" };
     d.events
         .as_ref()
         .map(|report| crate::history::overage::parse_cursor_charges(report, pool))
@@ -2106,7 +2094,7 @@ pub fn lanes(d: &Data) -> Vec<Lane> {
         // and Grok Bot come from requests of their own that may have
         // answered this pass.
         for lane in &mut out {
-            lane.stale = lane.label != PREPAID_LABEL && lane.label != "grok bot";
+            lane.stale = lane.pool_key != PREPAID_POOL && lane.label != "grok bot";
         }
     }
     out
@@ -2156,7 +2144,7 @@ fn fresh_lanes(d: &Data) -> Vec<Lane> {
                 stale: false,
                 projected: false,
                 apart: true,
-                pool_key: "usage_limit".into(),
+                pool_key: ADDITIONAL_POOL.into(),
                 unit: usd(),
                 role: PoolRole::Overage,
                 used: extra_cents(&state).map(|(u, _)| u / 100.0),
@@ -2168,10 +2156,7 @@ fn fresh_lanes(d: &Data) -> Vec<Lane> {
                 grant_total: None,
             });
         }
-        // What has been drawn from the prepaid balance, as a share of what
-        // was paid into it. Money on the account rather than an allowance
-        // on a clock, so it has no window: no reset to count down to and no
-        // pace to judge, and the summary draws neither for it.
+        // The balance has no time window or reset.
         if let Some(lane) = credits_lane(d) {
             out.push(lane);
         }
@@ -4400,14 +4385,14 @@ mod tests {
         // No limit and nothing spent: the account is not using one, so the
         // report says nothing about it at all.
         let text = report(&unified_data(false), 120);
-        assert!(!text.contains("usage limit"), "{text}");
+        assert!(!text.contains("additional usage"), "{text}");
         // No limit with money spent: the spend, with no bar.
         let mut d = unified_data(false);
         d.prepaid.as_mut().unwrap()["spentThisMonthCents"] = serde_json::json!("350");
         let text = report(&d, 120);
-        assert!(squeeze(&text).contains("usage limit no limit set"), "{text}");
+        assert!(squeeze(&text).contains("additional usage no limit set"), "{text}");
         assert!(squeeze(&text).contains("$3.50 this month"), "{text}");
-        assert!(!has_bar(&text, "usage limit"), "a bar of no limit: {text}");
+        assert!(!has_bar(&text, "additional usage"), "a bar of no limit: {text}");
     }
 
     #[test]
@@ -4495,7 +4480,7 @@ mod tests {
     }
 
     #[test]
-    fn the_unified_tab_draws_one_pool_under_spacexsi_and_each_bar_leads_its_money() {
+    fn the_unified_tab_draws_a_balance_and_a_separate_monthly_meter() {
         let d = unified_data(true);
         let text = report(&d, 120);
         for want in [
@@ -4508,15 +4493,13 @@ mod tests {
         ] {
             assert!(squeeze(&text).contains(want), "missing {want:?}: {text}");
         }
-        // Each bar leads its block, and its dollars and refill rule sit
-        // under it rather than above.
-        assert!(has_bar(&text, "prepaid credits") && has_bar(&text, "usage limit"), "{text}");
+        assert!(!has_bar(&text, "credit balance") && has_bar(&text, "additional usage"), "{text}");
         let lines: Vec<&str> = text.lines().collect();
         let at = |needle: &str| lines.iter().position(|l| l.contains(needle)).expect(needle);
-        assert!(at("prepaid credits") < at("left of $20.00 paid"), "{text}");
+        assert_eq!(at("credit balance"), at("left of $20.00 paid"), "{text}");
         assert!(at("left of $20.00 paid") < at("auto top-up"), "{text}");
-        assert!(at("auto top-up") < at("usage limit"), "{text}");
-        assert!(at("usage limit") < at("of $100.00 this month"), "{text}");
+        assert!(at("auto top-up") < at("additional usage"), "{text}");
+        assert!(at("additional usage") < at("of $100.00 this month"), "{text}");
         for gone in ["cursor models", "other models", "grok bot", "── QUOTA", "extra usage "] {
             assert!(!text.contains(gone), "{gone:?} drawn on the unified plan: {text}");
         }
@@ -4528,7 +4511,7 @@ mod tests {
         let mut d = unified_data(false);
         d.prepaid = Some(serde_json::json!({"billingMode": "PREPAID_BILLING_MODE_PREPAID", "eligible": true}));
         let text = report(&d, 120);
-        assert!(!text.contains("prepaid credits") && !text.contains("usage limit"), "{text}");
+        assert!(!text.contains("credit balance") && !text.contains("additional usage"), "{text}");
         assert!(!text.contains("auto top-up"), "a refill rule for credits nobody bought: {text}");
         let labels: Vec<String> = lanes(&d).into_iter().map(|l| l.label).collect();
         assert_eq!(labels, ["weekly pool"]);
@@ -4544,7 +4527,7 @@ mod tests {
         assert!(line.contains(&format!("resets {}", day_month(month_end))), "{line}");
         assert!(!line.contains(&format!("resets {}", day_month(week_end))), "the weekly reset: {line}");
         // And the summary lane is on the same monthly clock.
-        let extra = lanes(&d).into_iter().find(|l| l.label == "usage limit").expect("a usage limit lane");
+        let extra = lanes(&d).into_iter().find(|l| l.label == "additional usage").expect("a usage limit lane");
         assert_eq!(extra.reset, Some(month_end / 1000.0));
     }
 
@@ -4555,17 +4538,17 @@ mod tests {
         let stale: Vec<(String, bool)> = lanes(&d).into_iter().map(|l| (l.label, l.stale)).collect();
         assert_eq!(
             stale,
-            [("weekly pool".into(), true), ("usage limit".into(), true), ("prepaid credits".into(), false)],
+            [("weekly pool".into(), true), ("additional usage".into(), true), ("credit balance".into(), false)],
             "the prepaid balance answered this pass"
         );
     }
 
     #[test]
-    fn the_unified_summary_has_the_pool_and_only_the_bars_in_use_with_no_dollars() {
+    fn the_unified_lanes_preserve_the_funded_amount_and_spend_for_history() {
         let got = lanes(&unified_data(true));
         let labels: Vec<&str> = got.iter().map(|l| l.label.as_str()).collect();
-        assert_eq!(labels, ["weekly pool", "usage limit", "prepaid credits"], "{labels:?}");
-        assert!(labels.iter().all(|l| !l.contains('$')), "a dollar figure on [+]: {labels:?}");
+        assert_eq!(labels, ["weekly pool", "additional usage", "credit balance"], "{labels:?}");
+        assert_eq!(got[2].pool_key, "prepaid");
         let pool = &got[0];
         assert!((pool.pct - 5.052802599512591).abs() < 1e-9);
         assert_eq!(pool.window_secs, Some(7.0 * 86400.0), "the pool is weekly");
@@ -4574,12 +4557,13 @@ mod tests {
         assert_eq!((credits.window_secs, credits.reset), (None, None), "a balance has no clock");
         // No limit set: no limit bar.
         let labels: Vec<String> = lanes(&unified_data(false)).into_iter().map(|l| l.label).collect();
-        assert_eq!(labels, ["weekly pool", "prepaid credits"]);
-        // Half the balance spent is half the bar.
+        assert_eq!(labels, ["weekly pool", "credit balance"]);
+        // History still records how much was drawn.
         let mut d = unified_data(true);
         d.prepaid.as_mut().unwrap()["availableCents"] = serde_json::json!("1000");
-        let credits = lanes(&d).into_iter().find(|l| l.label == "prepaid credits").unwrap();
+        let credits = lanes(&d).into_iter().find(|l| l.label == "credit balance").unwrap();
         assert_eq!(credits.pct, 50.0);
+        assert_eq!((credits.used, credits.limit), (Some(10.0), Some(20.0)));
     }
 
     /// The measured pre-merge account: no unified marker anywhere.
@@ -4610,7 +4594,7 @@ mod tests {
         d.month = None;
         let text = report(&d, 120);
         assert!(text.contains("weekly pool"), "{text}");
-        assert!(squeeze(&text).contains("prepaid credits not reported"), "a failed call is not 'unused': {text}");
+        assert!(squeeze(&text).contains("credit balance not reported"), "a failed call is not 'unused': {text}");
         assert!(!text.contains("$20.00"), "a balance nobody read: {text}");
         // The limit still stands on the usage block, and its reset falls
         // back to the plan's own monthly end rather than the week.
@@ -4805,11 +4789,11 @@ mod tests {
         let d = unified_data(true);
         for w in [26usize, 30, 34, 40] {
             let text = report(&d, w);
-            for label in ["prepaid credits", "usage limit"] {
-                let row = text.lines().find(|l| l.trim_start().starts_with(label)).unwrap_or_else(|| panic!("{label} at {w}: {text}"));
-                assert!(row.trim_end().ends_with('%'), "{label}'s percentage cut at {w}: {row:?}");
-                assert!(row.chars().count() <= w - 1, "{w}: {row:?}");
-            }
+            assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains("credit balance $20.00 left"), "{w}: {text}");
+            assert!(!has_bar(&text, "credit balance"), "{w}: {text}");
+            let row = text.lines().find(|l| l.trim_start().starts_with("additional usage")).unwrap();
+            assert!(row.trim_end().ends_with('%'), "percentage cut at {w}: {row:?}");
+            assert!(row.chars().count() < w, "{w}: {row:?}");
         }
     }
 
@@ -4886,6 +4870,14 @@ mod tests {
 impl Data {
     pub fn unified_fixture(limit_set: bool) -> Data {
         tests::unified_data(limit_set)
+    }
+
+    pub fn with_prepaid(mut self, funded: u32, available: u32, monthly: u32) -> Data {
+        let prepaid = self.prepaid.as_mut().unwrap();
+        prepaid["fundedCents"] = funded.into();
+        prepaid["availableCents"] = available.into();
+        prepaid["spentThisMonthCents"] = monthly.into();
+        self
     }
 
     pub fn own_plan_fixture() -> Data {

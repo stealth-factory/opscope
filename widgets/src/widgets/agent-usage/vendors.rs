@@ -24,6 +24,7 @@ use std::collections::HashMap;
 
 use opscope_core as tc;
 
+use crate::cursor::{ADDITIONAL_POOL, PREPAID_POOL};
 use crate::shared::*;
 use crate::*;
 
@@ -628,7 +629,9 @@ fn group_agent(heading: &str) -> String {
 }
 
 fn rank_by_worst_lane<T>(groups: &mut [(T, Vec<Lane>)]) {
-    let worst = |g: &Vec<Lane>| g.iter().map(|l| l.pct).fold(0.0f64, f64::max);
+    // Cumulative funding is not a quota. Spending earlier top-ups should
+    // never push a provider above one nearing a real limit.
+    let worst = |g: &Vec<Lane>| g.iter().filter(|l| l.pool_key != PREPAID_POOL).map(|l| l.pct).fold(0.0f64, f64::max);
     groups.sort_by(|a, b| worst(&b.1).total_cmp(&worst(&a.1)));
 }
 
@@ -849,7 +852,7 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
     // the structure says who owns what, the ordering still answers which
     // one runs out first.
     rank_by_worst_lane(&mut groups);
-    let total: usize = groups.iter().map(|(_, g)| g.len()).sum();
+    let total = groups.iter().flat_map(|(_, g)| g).filter(|l| l.pool_key != PREPAID_POOL).count();
     let label_w = groups
         .iter()
         .flat_map(|(_, g)| g.iter())
@@ -935,6 +938,21 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
             if lane.apart {
                 rows.push(String::new());
             }
+            if lane.pool_key == PREPAID_POOL {
+                // Exact dollar amounts from the reading, never the rounded percentage.
+                if let (Some(paid), Some(used)) = (lane.limit, lane.used) {
+                    let balance = dollars(paid - used, false);
+                    let label = format!("   {} ", tc::pad(&lane.label, label_w));
+                    let colour = if paid <= used { &p.warn } else { &p.txt };
+                    if label.len() + balance.len() < w {
+                        rows.push(tc::seg(&[(&p.dim, label), (colour, balance)], w - 1));
+                    } else {
+                        rows.push(tc::seg(&[(&p.dim, format!("   {}", lane.label))], w - 1));
+                        rows.push(tc::seg(&[(colour, format!("     {balance}"))], w - 1));
+                    }
+                }
+                continue;
+            }
             let used = (lane.pct / 100.0).clamp(0.0, 1.0);
             // "cached" used to replace the countdown outright, which threw
             // away a fact to report an adjective. A reading a few minutes old
@@ -984,12 +1002,25 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
             let guessed = pace_guessed(lane.stale, lane.projected, lane.reset);
             let cushion = lead(lane.pct, lane.window_secs, lane.reset);
             let (pace_colour, pace_txt) = pace_cell(cushion, guessed, p);
-            let mut line: Vec<(String, String)> = vec![(
-                p.dim.clone(),
-                format!("   {} ", tc::pad(&lane.label, label_w)),
-            )];
-            line.extend(paced_bar_with_plot(plots, rows.len(), &line, used,
-                elapsed_of(lane.window_secs, lane.reset), bar_room, hue, p));
+            let amounts = if lane.pool_key == ADDITIONAL_POOL {
+                lane.used.zip(lane.limit).map(|(spent, cap)| format!("  ${spent:.2} / ${cap:.2}"))
+            } else {
+                None
+            };
+            // Keep the monetary pair together. On smaller panes put it below
+            // the percentage instead of sacrificing the reset or the pace.
+            let inline = amounts.as_ref().is_some_and(|s| bar_room >= s.len() + 8);
+            let reserved = amounts.as_ref().filter(|_| inline).map_or(0, String::len);
+            let pct = pct_text(lane.pct);
+            let mandatory = label_w + 1 + pct.len() + 2 * usize::from(any_stale);
+            let indent = w.saturating_sub(mandatory + 2).min(3);
+            let room = w.saturating_sub(1 + mandatory + indent + reserved);
+            let mut line = vec![(p.dim.clone(), format!("{}{} ", " ".repeat(indent), tc::pad(&lane.label, label_w)))];
+            let bar = (bar_room - reserved).min(room);
+            if bar > 0 {
+                line.extend(paced_bar_with_plot(plots, rows.len(), &line, used,
+                    elapsed_of(lane.window_secs, lane.reset), bar, hue, p));
+            }
             if any_stale {
                 // Held for every lane, so the percentages stay in one
                 // column whether the row beside them is cached or not.
@@ -1002,15 +1033,26 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
                     },
                 ));
             }
-            line.push((
-                pct_colour(lane.pct, hue, p),
-                pct_text(lane.pct),
-            ));
-            line.push((pace_colour, pace_txt));
-            line.push((tone, when));
+            line.push((pct_colour(lane.pct, hue, p), pct));
+            let mut spare = room - bar;
+            if pace_txt.len() <= spare {
+                spare -= pace_txt.len();
+                line.push((pace_colour, pace_txt));
+            }
+            if when.len() <= spare {
+                line.push((tone, when));
+            }
+            if let Some(pair) = amounts.as_ref().filter(|_| inline) {
+                line.push((p.txt.clone(), pair.clone()));
+            }
             let refs: Vec<(&str, String)> =
                 line.iter().map(|(c, t)| (c.as_str(), t.clone())).collect();
             rows.push(tc::seg(&refs, w - 1));
+            if let Some(pair) = amounts.filter(|_| !inline) {
+                for part in tc::wrap_words(pair.trim(), w.saturating_sub(5).max(1)) {
+                    rows.push(tc::seg(&[(&p.txt, format!("    {part}"))], w - 1));
+                }
+            }
         }
         // Grok alone can be reading a file rather than a server, and a
         // reader who does not know that has no way to tell this row from
@@ -2481,10 +2523,9 @@ mod tests {
         // The summary still sees Cursor and Grok, though the strip folded them.
         let summary = plain(&tab_body(SUMMARY_TAB, &s, 120, 40, &Config::default(), &palette(), &tabs)).join("\n");
         assert!(summary.contains("SpaceXSI"), "{summary}");
-        // Percentages only on [+]: the dollars, the refill rule and the
-        // top-ups are the detailed tab's.
-        assert!(summary.contains("prepaid credits") && summary.contains("usage limit"), "{summary}");
-        for gone in ["$20", "$100", "auto top-up", "top-ups", "payment method", "by product"] {
+        assert_eq!(summary.matches("credit balance").count(), 1, "{summary}");
+        assert!(summary.contains("$20.00") && summary.contains("$0.00 / $100.00"), "{summary}");
+        for gone in ["auto top-up", "top-ups", "payment method", "by product"] {
             assert!(!summary.contains(gone), "{gone:?} on [+]: {summary}");
         }
         for w in [30usize, 58, 120] {
@@ -2492,6 +2533,36 @@ mod tests {
                 assert!(row.chars().count() <= w - 1, "{} wide at {w}: {row:?}", row.chars().count());
             }
         }
+    }
+
+    #[test]
+    fn prepaid_is_cash_not_a_limit_or_a_ranking_signal() {
+        let mut s = State {
+            cursor: crate::cursor::Data::unified_fixture(true).with_prepaid(25000, 1234, 345),
+            ..State::default()
+        };
+        s.cursor.spacexsi = Spacexsi::Alone;
+        let mut groups = vec![
+            ("cursor", crate::cursor::lanes(&s.cursor)),
+            ("other", vec![Lane { pct: 60.0, ..Lane::default() }]),
+        ];
+        rank_by_worst_lane(&mut groups);
+        assert_eq!(groups[0].0, "other");
+        for w in [26, 30, 40, 57, 65, 80, 120] {
+            let mut plots = Vec::new();
+            let rows = plain(&summary_with_plots(&s, w, &palette(), &["cursor"], &mut plots));
+            let text = rows.join("\n");
+            assert_eq!(plots.len(), 2, "{w}: {text}");
+            assert!(text.contains("2 limits") && text.contains("additional usage"), "{w}: {text}");
+            assert!(text.contains("3.5%") && text.contains("$3.45 / $100.00"), "{w}: {text}");
+            let balance = rows.iter().find(|r| r.contains("credit balance")).unwrap();
+            assert!(!balance.contains('%') && !balance.contains('░'), "{w}: {text}");
+            assert_eq!(text.matches("$12.34").count(), 1, "{w}: {text}");
+            assert!(!text.contains("$250") && !text.contains("95%"), "{w}: {text}");
+        }
+        s.cursor = crate::cursor::Data::unified_fixture(false).with_prepaid(2000, 0, 0);
+        let text = plain(&summary_for(&s, 80, &palette(), &["cursor"])).join("\n");
+        assert!(text.contains("$0.00") && !text.contains("additional usage"), "{text}");
     }
 
     #[test]
@@ -2511,7 +2582,7 @@ mod tests {
                 // A lane row ends in its percentage, its pace, or its
                 // countdown - never in a figure cut short.
                 if row.starts_with("   ") && row.contains('%') {
-                    let end = row.trim_end();
+                    let end = row.trim_end().trim_end_matches("$0.00 / $100.00").trim_end();
                     assert!(
                         end.ends_with('%') || end.ends_with('h') || end.ends_with('m') || end.ends_with("resetting"),
                         "a cut row at {w}: {row:?}"
@@ -2661,7 +2732,7 @@ mod tests {
         let summary = summary_text(&s);
         assert_eq!(summary.matches("SpaceXSI").count(), 1, "two SpaceXSI groups: {summary}");
         assert!(summary.contains("weekly pool"), "Grok's pool dropped: {summary}");
-        assert!(summary.contains("usage limit"), "Cursor's money dropped: {summary}");
+        assert!(summary.contains("additional usage"), "Cursor's money dropped: {summary}");
         s.cursor.pool_from_grok = Some(grok_pool);
         let tabs: Vec<String> = ["+", "cursor", "grok"].iter().map(|t| t.to_string()).collect();
         let body = plain(&tab_body("spacexsi", &s, 120, 40, &Config::default(), &palette(), &tabs)).join("\n");

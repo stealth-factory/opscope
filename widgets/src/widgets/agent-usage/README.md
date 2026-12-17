@@ -480,17 +480,16 @@ report, the profile's activity, and the account's spend and plan.
 ```
  ── SpaceXSI ── live · weekly · resets in 6d 22h
   14% of the week gone
-  weekly pool     ███▓▓▓░░░░░░░░░░░░░░░░░░░░░░░   10%  +9%
-                  ■ Cursor    ~5%
-                  ■ Grok Bot  ~5%
+  weekly pool      ███▓▓▓░░░░░░░░░░░░░░░░░░░░░░░   10%  +9%
+                   ■ Cursor    ~5%
+                   ■ Grok Bot  ~5%
 
  ── EXTRA USAGE ── month 13 Oct → 12 Nov
-  prepaid credits ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0%
-                  $20.00 left of $20.00 paid · $0.00 used
-                  auto top-up $10.00 when below $2.00 · payment method saved
-                  top-ups 13 Oct $20.00 manual
-  usage limit     ┃░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0%
-                  $0.00 of $100.00 this month · $100.00 left · resets 12 Nov
+  credit balance   $20.00 left of $20.00 paid · $0.00 used
+                   auto top-up $10.00 when below $2.00 · payment method saved
+                   top-ups 13 Oct $20.00 manual
+  additional usage ┃░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0%
+                   $0.00 of $100.00 this month · $100.00 left · resets 12 Nov
 
  ── ACTIVITY ── profile tokens / day · peak 937.0M on Sep 16
   streak 2 days · longest 33
@@ -536,21 +535,18 @@ same calls also carry cursor.com's minimum, maximum and recommended limits;
 they are settings-page hints rather than usage, and on the measured account
 the limit sat below the stated minimum, so they are left out.
 
-On `[+]` the SpaceXSI group has up to three bars, named the same way on the tab,
-as **percentages only** — the dollars and the refill rule are the tab's:
+On `[+]` the SpaceXSI group shows up to two quota bars and a balance.
 
-- `weekly pool` — the shared included allowance, on its weekly clock.
-- `usage limit` — this month's additional usage against what cursor.com calls
-  the *Monthly additional usage limit*, on the monthly clock.
-- `prepaid credits` — what has been drawn from the prepaid balance against what
-  was paid in; X calls this balance *Additional usage credits*. No countdown
-  and no pace, since a balance has no clock.
+- `weekly pool` shows the share of the included weekly allowance used.
+- `additional usage` shows this month's spending as a percentage of the
+  monthly limit, with the dollars spent and the cap alongside or just below.
+- `credit balance` shows the prepaid dollars still available. Past top-ups
+  do not count towards quota rankings. The SpaceXSI tab also shows funding,
+  spending and top-up details.
 
-A bar shows only when its feature is in use: no `prepaid credits` for an
-account that has paid nothing in, and no `usage limit` without a limit. With
-no limit but money spent this month, the tab still states the spend, with no
-bar. A prepaid call that failed says `not reported` on the tab, because a
-failure is not the same as an unused balance.
+The balance appears once the account has been funded. With no monthly cap,
+the tab still shows any additional spending and the summary omits the bar.
+If the prepaid call fails, the tab says `not reported`.
 
 Each vendor is read on its own terms, every refresh:
 
