@@ -473,6 +473,7 @@ fn agent_hue(name: &str) -> Option<(u8, u8, u8)> {
         // Perplexity's teal, its brand #20808D: the theme's cyan, which
         // every theme keeps readable on the selected-row tint.
         "perplexity" => perplexity_hue(),
+        "vercel" => tc::theme::colour(tc::Role::Fg),
         "devin" => tc::theme::colour(tc::Role::Accent),
         // Droid's olive: between the theme's green and yellow.
         "droid" => hue_between(tc::Role::Green, tc::Role::Yellow, 0.5),
@@ -514,7 +515,7 @@ fn agent_steps(name: &str) -> [(u8, u8, u8); 4] {
 const SUMMARY_TAB: &str = "+";
 const ORDER: &[&str] = &[
     "claude", "codex", "cursor", "grok", "copilot", "antigravity", "notion", "perplexity",
-    "devin", "droid",
+    "devin", "droid", "vercel",
 ];
 const MONTHS: &[&str] = &[
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -2112,6 +2113,8 @@ struct Config {
     /// The environment variable holding that key when `factory_api_key` is
     /// empty. Empty means `FACTORY_API_KEY`.
     factory_api_key_env: String,
+    vercel_api_key: String,
+    vercel_api_key_env: String,
     /// Set when the settings came from a leftover `usage` section rather
     /// than `agent_usage`. The pane says so, because a silent fallback is
     /// how a rename looks like nothing changed.
@@ -2185,6 +2188,8 @@ fn config_from(raw: &serde_json::Value, legacy_section: bool) -> Config {
             .unwrap_or(true),
         factory_api_key: tc::cfg_str(&raw, "factory_api_key", ""),
         factory_api_key_env: tc::cfg_str(&raw, "factory_api_key_env", crate::droid::API_KEY_ENV),
+        vercel_api_key: tc::cfg_str(&raw, "vercel_api_key", ""),
+        vercel_api_key_env: tc::cfg_str(&raw, "vercel_api_key_env", crate::vercel::KEY_ENV),
         antigravity_start: raw
             .get("antigravity_start")
             .and_then(|v| v.as_bool())
@@ -2408,6 +2413,7 @@ fn agent_spec(name: &str) -> (&'static str, Vec<&'static str>, Vec<String>) {
         // not a binary and not a browser. `detect_agents` resolves both.
         "devin" => ("Devin", vec![], vec![]),
         "droid" => ("Droid", vec![], vec![]),
+        "vercel" => ("Vercel AI Gateway", vec![], vec![]),
         other => (Box::leak(other.to_string().into_boxed_str()), vec![], vec![]),
     }
 }
@@ -2494,6 +2500,10 @@ fn detect_agents(cfg: &Config) -> HashMap<String, Presence> {
         Presence {
             present: !crate::droid::api_key(cfg).0.is_empty(),
         },
+    );
+    found.insert(
+        "vercel".into(),
+        Presence { present: !crate::vercel::api_key(cfg).is_empty() },
     );
     found
 }
@@ -3281,6 +3291,7 @@ mod notion;
 mod perplexity;
 mod devin;
 mod droid;
+mod vercel;
 mod codex;
 mod copilot;
 mod cursor;

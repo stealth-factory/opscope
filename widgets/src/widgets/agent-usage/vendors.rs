@@ -39,6 +39,7 @@ pub struct State {
     pub perplexity: crate::perplexity::Data,
     pub devin: crate::devin::Data,
     pub droid: crate::droid::Data,
+    pub vercel: crate::vercel::Data,
     pub installed: HashMap<String, Presence>,
     pub fetched: f64,
     pub err: String,
@@ -126,6 +127,9 @@ pub fn read_all(
     section(caches, "devin");
     let droid = crate::droid::read(caches, cfg, droid_shown);
     section(caches, "droid");
+    let vercel_shown = chosen_agents(&installed, cfg).iter().any(|name| name == "vercel");
+    let vercel = crate::vercel::read(caches, cfg, vercel_shown);
+    section(caches, "vercel");
     let mut state = State {
         claude,
         codex,
@@ -137,6 +141,7 @@ pub fn read_all(
         perplexity,
         devin,
         droid,
+        vercel,
         installed,
         fetched: 0.0,
         err: String::new(),
@@ -662,6 +667,7 @@ fn quiet_of(name: &str, s: &State) -> (String, bool) {
         "perplexity" => crate::perplexity::why_no_lane(&s.perplexity),
         "devin" => crate::devin::why_no_lane(&s.devin),
         "droid" => crate::droid::why_no_lane(&s.droid),
+        "vercel" => return crate::vercel::summary(&s.vercel),
         _ => String::new(),
     };
     let warn = quiet_is_actionable(&note);
@@ -736,7 +742,7 @@ fn quiet_block(said: &[(String, String, bool)], s: &State, w: usize, p: &Palette
             p.dim.as_str()
         };
         rows.extend(
-            wrap_text(note, w.saturating_sub(5).max(20))
+            tc::wrap_words(note, w.saturating_sub(5).max(1))
                 .into_iter()
                 .map(|l| tc::seg(&[(tone, format!("   {}", l))], w - 1)),
         );
@@ -1244,6 +1250,7 @@ fn tab_rows(name: &str, s: &State, w: usize, h: usize, cfg: &Config, p: &Palette
         "perplexity" => crate::perplexity::tab_with_plots(&s.perplexity, w, h, cfg, p, plots),
         "devin" => crate::devin::tab_with_plots(&s.devin, w, h, cfg, p, plots),
         "droid" => crate::droid::tab_with_plots(&s.droid, w, h, cfg, p, plots),
+        "vercel" => crate::vercel::tab(&s.vercel, w, p),
         other => unknown(other, &s.installed, w, p),
     }
 }
