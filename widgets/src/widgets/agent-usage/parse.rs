@@ -18,6 +18,64 @@
 
 use crate::iso_epoch;
 
+pub fn parse_vercel_period(text: &str, now_ms: i64) -> Option<(i64, i64)> {
+    let body: serde_json::Value = serde_json::from_str(text).ok()?;
+    let bound = |field: &str| {
+        chrono::DateTime::parse_from_rfc3339(body["period"][field].as_str()?)
+            .ok().map(|t| t.timestamp_millis())
+    };
+    let (start, end) = (bound("from")?, bound("to")?);
+    // A rolling lookback (e.g. Hobby) ends at query time. It is not a cycle.
+    (start < now_ms && now_ms < end && end - start <= 32 * 86_400_000).then_some((start, end))
+}
+
+#[derive(Default)]
+pub struct VercelRequests {
+    seen: std::collections::HashSet<String>,
+    pub models: std::collections::BTreeMap<String, f64>,
+}
+
+/// Only a complete traversal can publish these sums. Drop the accumulator on
+/// any bad page, including a missing pagination field or repeated generation.
+pub fn parse_vercel_page(
+    text: &str,
+    start: i64,
+    through: i64,
+    requests: &mut VercelRequests,
+) -> Result<Option<String>, ()> {
+    let page: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+    if page.get("error").is_some() || page.get("warnings").is_some() {
+        return Err(());
+    }
+    let rows = page["requests"].as_array().ok_or(())?;
+    for row in rows {
+        let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().ok_or(())?)
+            .map_err(|_| ())?.timestamp_millis();
+        let id = row["generationId"].as_str().ok_or(())?;
+        if !(start..=through).contains(&at) || id.is_empty() || !requests.seen.insert(id.into()) {
+            return Err(());
+        }
+        let cost = row["billedCost"].as_f64().ok_or(())?;
+        if cost < 0.0 || !cost.is_finite() {
+            return Err(());
+        }
+        if cost > 0.0 {
+            let model = row["aiModel"].as_str().ok_or(())?;
+            if model.trim().is_empty() || model.chars().any(char::is_control) {
+                return Err(());
+            }
+            *requests.models.entry(model.to_owned()).or_default() += cost;
+        }
+    }
+    match page["pagination"].get("next") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(token)) if !rows.is_empty() && !token.is_empty()
+            && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            Ok(Some(token.clone())),
+        _ => Err(()),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VercelCredits {
     pub balance: String,

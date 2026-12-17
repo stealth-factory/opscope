@@ -74,6 +74,9 @@ relative to the cycle grant. Set agent_usage.vercel_api_key
 or AI_GATEWAY_API_KEY (renamed by agent_usage.vercel_api_key_env).
 The setting wins. Only the selected vercel provider sends the key to
 ai-gateway.vercel.sh. No metered reporting queries are made.
+For cycle spend and each model's share, set agent_usage.vercel_usage_team
+to the same team's slug or ID. This enables billing and request log reads
+through the signed-in Vercel CLI. Empty disables CLI reads.
 
 Droid (Factory) reads token rate limits, or the older standard and premium
 token pools, with a Factory API key. The key goes in

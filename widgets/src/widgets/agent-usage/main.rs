@@ -2115,6 +2115,7 @@ struct Config {
     factory_api_key_env: String,
     vercel_api_key: String,
     vercel_api_key_env: String,
+    vercel_usage_team: String,
     /// Set when the settings came from a leftover `usage` section rather
     /// than `agent_usage`. The pane says so, because a silent fallback is
     /// how a rename looks like nothing changed.
@@ -2190,6 +2191,7 @@ fn config_from(raw: &serde_json::Value, legacy_section: bool) -> Config {
         factory_api_key_env: tc::cfg_str(&raw, "factory_api_key_env", crate::droid::API_KEY_ENV),
         vercel_api_key: tc::cfg_str(&raw, "vercel_api_key", ""),
         vercel_api_key_env: tc::cfg_str(&raw, "vercel_api_key_env", crate::vercel::KEY_ENV),
+        vercel_usage_team: tc::cfg_str(&raw, "vercel_usage_team", ""),
         antigravity_start: raw
             .get("antigravity_start")
             .and_then(|v| v.as_bool())

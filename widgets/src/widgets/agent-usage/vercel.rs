@@ -14,12 +14,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use crate::parse::{parse_vercel_credits, TokenPass, VercelCredits};
+use crate::parse::{
+    parse_vercel_credits, parse_vercel_page, parse_vercel_period, TokenPass, VercelCredits,
+    VercelRequests,
+};
 use crate::shared::{
     account_tag, cached, kept, remember_refusal, secret, taken_at, Caches, LIVE_TTL,
 };
 use crate::{ago, Config, Palette};
+use chrono::{DateTime, Local, Utc};
 use opscope_core as tc;
+use serde_json::{json, Value};
 
 pub const KEY_ENV: &str = "AI_GATEWAY_API_KEY";
 const URL: &str = "https://ai-gateway.vercel.sh/v1/credits";
@@ -28,6 +33,7 @@ const UNREADABLE: &str = "Could not read Vercel's credit response";
 #[derive(Clone)]
 pub struct Data {
     credits: Option<VercelCredits>,
+    spend: Option<Result<Spend, String>>,
     at: f64,
     why: String,
 }
@@ -36,6 +42,7 @@ impl Default for Data {
     fn default() -> Self {
         Self {
             credits: None,
+            spend: None,
             at: 0.0,
             why: "Waiting for Vercel credits".into(),
         }
@@ -70,14 +77,21 @@ fn failure(message: &str) -> String {
 }
 
 pub fn read(caches: &mut Caches, cfg: &Config, shown: bool) -> Data {
-    read_with(caches, cfg, shown, |key| {
+    let mut data = read_with(caches, cfg, shown, |key| {
         let auth = format!("Bearer {key}");
         tc::get_without_redirects(
             URL,
             &[("Authorization", &auth), ("Accept", "application/json")],
             15,
         )
-    })
+    });
+    let team = cfg.vercel_usage_team.trim();
+    if let Some(credits) = &data.credits {
+        if !team.is_empty() {
+            data.spend = Some(read_spend(caches, team, cfg, credits));
+        }
+    }
+    data
 }
 
 fn read_with(
@@ -131,7 +145,158 @@ fn read_with(
     if credits.is_none() && why.is_empty() {
         why = "Waiting for Vercel credits".into();
     }
-    Data { credits, at, why }
+    Data {
+        credits,
+        at,
+        why,
+        spend: None,
+    }
+}
+
+#[derive(Clone)]
+struct Spend {
+    team: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    through: DateTime<Utc>,
+    models: Vec<(String, f64)>,
+    total: f64,
+}
+
+const INCOMPLETE: &str = "Incomplete Vercel request logs · cycle spend unavailable";
+const PERIOD: &str = "Vercel did not return a current billing cycle within the 32-day log window";
+
+fn collect_spend(
+    team: &str,
+    mut run: impl FnMut(&[&str]) -> Result<String, &'static str>,
+) -> Result<Value, &'static str> {
+    let billing = run(&["vercel", "billing", "usage", "--scope", team, "--json"])?;
+    let through = Utc::now().timestamp_millis();
+    let (start, end) = parse_vercel_period(&billing, through).ok_or(PERIOD)?;
+    let iso = |ms| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .ok_or(PERIOD)
+    };
+    let (since, until) = (iso(start)?, iso(through)?);
+    let mut requests = VercelRequests::default();
+    let mut cursors = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "vercel",
+            "ai-gateway",
+            "requests",
+            "list",
+            "--scope",
+            team,
+            "--json",
+            "--limit",
+            "1000",
+        ];
+        if let Some(token) = &cursor {
+            args.extend(["--next", token]);
+        } else {
+            args.extend(["--since", &since, "--until", &until]);
+        }
+        let page = run(&args)?;
+        cursor = parse_vercel_page(&page, start, through, &mut requests).map_err(|_| INCOMPLETE)?;
+        match &cursor {
+            None => break,
+            Some(token) if !cursors.insert(token.clone()) => return Err(INCOMPLETE),
+            _ => {}
+        }
+    }
+    // Shared readings must never contain request IDs, CLI output or cursors.
+    Ok(json!({"start":start, "end":end, "through":through, "models": requests.models}))
+}
+
+fn read_spend(
+    caches: &mut Caches,
+    team: &str,
+    cfg: &Config,
+    credits: &VercelCredits,
+) -> Result<Spend, String> {
+    if !team.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !team
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Set vercel_usage_team to the Gateway team's slug or ID".into());
+    }
+    let slot = format!(
+        "vercel:spend:{}:{}",
+        account_tag(team),
+        account_tag(&api_key(cfg))
+    );
+    let value = cached(caches, &slot, 600.0, || {
+        let started = std::time::Instant::now();
+        let result = collect_spend(team, |args| {
+            let remaining = 30u64.saturating_sub(started.elapsed().as_secs());
+            if remaining == 0 {
+                return Err(INCOMPLETE);
+            }
+            let output = tc::run_full(args, remaining)
+                .map_err(|_| "Vercel CLI unavailable or timed out · check vercel on PATH")?;
+            if !output.status.success() {
+                return Err(
+                    "Vercel CLI could not read spend · check CLI version, login and team access",
+                );
+            }
+            String::from_utf8(output.stdout).map_err(|_| INCOMPLETE)
+        });
+        Some(result.unwrap_or_else(|why| json!({"why":why})))
+    })
+    .ok_or(INCOMPLETE)?;
+    spend_from_reading(&value, team, credits)
+}
+
+fn spend_from_reading(value: &Value, team: &str, credits: &VercelCredits) -> Result<Spend, String> {
+    if let Some(why) = value["why"].as_str() {
+        return Err(why.into());
+    }
+    let time = |key: &str| {
+        value[key]
+            .as_i64()
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .ok_or(INCOMPLETE)
+    };
+    let (start, end, through) = (time("start")?, time("end")?, time("through")?);
+    if !(start..end).contains(&through) || end <= Utc::now() {
+        return Err("Billing cycle changed · refresh for current spend".into());
+    }
+    if let TokenPass::Active { resets_at, .. } = &credits.pass {
+        if (end.timestamp() - resets_at.timestamp()).abs() > 1 {
+            return Err(
+                "CLI billing cycle differs from Token Pass · check vercel_usage_team and refresh"
+                    .into(),
+            );
+        }
+    }
+    let mut models: Vec<_> = value["models"]
+        .as_object()
+        .ok_or(INCOMPLETE)?
+        .iter()
+        .map(|(model, cost)| {
+            cost.as_f64()
+                .filter(|n| *n > 0.0)
+                .map(|n| (model.clone(), n))
+        })
+        .collect::<Option<_>>()
+        .ok_or(INCOMPLETE)?;
+    models.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total = models.iter().fold(0.0, |sum, row| sum + row.1);
+    if !total.is_finite() {
+        return Err(INCOMPLETE.into());
+    }
+    Ok(Spend {
+        team: team.to_owned(),
+        start,
+        end,
+        through,
+        models,
+        total,
+    })
 }
 
 fn usd(amount: &str) -> String {
@@ -204,13 +369,27 @@ pub fn push_meter(
         return;
     }
     let fraction = left / grant;
-    let percent = match fraction {
+    let label = format!("   {}% left ", percent(fraction));
+    push_bar(rows, plots, label, fraction, w, p);
+}
+
+fn percent(fraction: f64) -> String {
+    match fraction {
         n if n > 0.0 && n < 0.01 => "<1".to_owned(),
         n if n > 0.99 && n < 1.0 => ">99".to_owned(),
         n => format!("{:.0}", n * 100.0),
-    };
-    let label = format!("   {percent}% left ");
-    let room = w.saturating_sub(label.len() + 1);
+    }
+}
+
+fn push_bar(
+    rows: &mut Vec<String>,
+    plots: &mut Vec<tc::Plot>,
+    label: String,
+    fraction: f64,
+    w: usize,
+    p: &Palette,
+) {
+    let room = w.saturating_sub(tc::display_width(&label) + 1);
     if room < 3 {
         return;
     }
@@ -229,6 +408,102 @@ pub fn push_meter(
     rows.push(tc::seg(&refs, w - 1));
 }
 
+fn push_line(rows: &mut Vec<String>, w: usize, colour: &str, text: &str) {
+    let width = w.saturating_sub(3).max(1);
+    let parts = if tc::display_width(text) <= width {
+        vec![text.to_owned()]
+    } else {
+        tc::wrap_words(text, width)
+    };
+    for part in parts {
+        rows.push(tc::seg(
+            &[(colour, format!("  {part}"))],
+            w.saturating_sub(1),
+        ));
+    }
+}
+
+fn billed(n: f64) -> String {
+    if n > 0.0 && n < 0.01 {
+        "<$0.01".into()
+    } else {
+        format!("${n:.2}")
+    }
+}
+
+fn push_spend(
+    rows: &mut Vec<String>,
+    plots: &mut Vec<tc::Plot>,
+    result: &Result<Spend, String>,
+    w: usize,
+    p: &Palette,
+) {
+    rows.push(String::new());
+    push_line(rows, w, &p.lbl, "CURRENT BILLING CYCLE");
+    let spend = match result {
+        Err(why) => return push_line(rows, w, &p.warn, why),
+        Ok(s) if s.end <= Utc::now() => {
+            return push_line(rows, w, &p.warn, "Billing cycle changed · awaiting refresh")
+        }
+        Ok(s) => s,
+    };
+    let date = |t: DateTime<Utc>| t.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    push_line(
+        rows,
+        w,
+        &p.dim,
+        &format!(
+            "{} · {} to {}",
+            spend.team,
+            date(spend.start),
+            date(spend.end)
+        ),
+    );
+    push_line(
+        rows,
+        w,
+        &p.dim,
+        &format!(
+            "Requests through {}",
+            spend
+                .through
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M %:z")
+        ),
+    );
+    push_line(
+        rows,
+        w,
+        &p.txt,
+        &format!("Total spend     {}", billed(spend.total)),
+    );
+    if spend.models.is_empty() {
+        return;
+    }
+    push_line(rows, w, &p.lbl, "MODEL · SHARE OF SPEND");
+    let widest = spend
+        .models
+        .iter()
+        .map(|(model, _)| tc::display_width(model))
+        .max()
+        .unwrap_or(0);
+    for (model, cost) in &spend.models {
+        let share = cost / spend.total;
+        let amount = format!("{:>8}  {:>3}% ", billed(*cost), percent(share));
+        let name = format!("{model}{}", " ".repeat(widest - tc::display_width(model)));
+        let mut label = format!("  {name}  {amount}");
+        if tc::display_width(&label) + 9 > w {
+            push_line(rows, w, &p.txt, model);
+            label = format!("  {amount}");
+        }
+        if tc::display_width(&label) + 4 <= w {
+            push_bar(rows, plots, label, share, w, p);
+        } else {
+            push_line(rows, w, &p.txt, amount.trim());
+        }
+    }
+}
+
 #[cfg(test)]
 fn tab(d: &Data, w: usize, p: &Palette) -> Vec<String> {
     tab_with_plots(d, w, p, &mut Vec::new())
@@ -236,20 +511,7 @@ fn tab(d: &Data, w: usize, p: &Palette) -> Vec<String> {
 
 pub fn tab_with_plots(d: &Data, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>) -> Vec<String> {
     let mut rows = Vec::new();
-    let mut line = |colour: &str, text: &str| {
-        let width = w.saturating_sub(3).max(1);
-        let parts = if tc::display_width(text) <= width {
-            vec![text.to_owned()]
-        } else {
-            tc::wrap_words(text, width)
-        };
-        for part in parts {
-            rows.push(tc::seg(
-                &[(colour, format!("  {part}"))],
-                w.saturating_sub(1),
-            ));
-        }
-    };
+    let mut line = |colour: &str, text: &str| push_line(&mut rows, w, colour, text);
     line(&p.lbl, "VERCEL AI GATEWAY · TEAM");
     if !d.why.is_empty() {
         line(&p.warn, &d.why);
@@ -293,6 +555,9 @@ pub fn tab_with_plots(d: &Data, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>
             }
         }
     }
+    if let Some(spend) = &d.spend {
+        push_spend(&mut rows, plots, spend, w, p);
+    }
     rows
 }
 
@@ -314,6 +579,129 @@ mod tests {
             "balance":"-0.001", "total_used":"135.6",
             "token_pass":{"granted":"15","remaining":"21.04","resets_at":"2099-12-01T00:00:00.000Z"}
         })
+    }
+
+    #[test]
+    fn spend_uses_every_page_and_only_billed_cost() {
+        let now = Utc::now();
+        let start = now - chrono::Duration::days(7);
+        let end = now + chrono::Duration::days(23);
+        let period = json!({"period":{"from":start.to_rfc3339(),"to":end.to_rfc3339()}});
+        let row = |id: &str, model: &str, cost: f64| {
+            json!({
+                "generationId":id,"timestamp":start.to_rfc3339(), "aiModel":model,
+                "cost":999, "billedCost":cost, "keyId":"private-key-id"
+            })
+        };
+        let mut calls = 0;
+        let reading = collect_spend("demo", |args| {
+            calls += 1;
+            assert!(args.windows(2).any(|w| w == ["--scope","demo"]));
+            assert!(args.contains(&"--json"));
+            if calls == 1 {
+                assert!(args.starts_with(&["vercel","billing","usage"]));
+                return Ok(period.to_string());
+            }
+            assert!(args.starts_with(&["vercel","ai-gateway","requests","list"]));
+            if calls == 2 {
+                assert!(args.contains(&"--since") && args.contains(&"--until"));
+                return Ok(json!({"requests":[row("req1","provider/a",12.0),row("req2","provider/b",18.0)],
+                                  "pagination":{"next":"cursor_1"}}).to_string());
+            }
+            assert!(args.ends_with(&["--next","cursor_1"]));
+            assert!(!args.contains(&"--since"));
+            Ok(json!({"requests":[row("req3","provider/a",18.0),row("req4","provider/c",12.0),row("req5","free",0.0)],
+                       "pagination":{"next":null}}).to_string())
+        }).unwrap();
+        assert_eq!(calls, 3);
+        for private in ["req1", "private-key-id", "cursor_1"] {
+            assert!(!reading.to_string().contains(private));
+        }
+        let mut body = credits();
+        body["token_pass"]["resets_at"] = json!(end.to_rfc3339());
+        let c = parse_vercel_credits(&body.to_string()).unwrap();
+        let spend = spend_from_reading(&reading, "demo", &c).unwrap();
+        assert_eq!(spend.total, 60.0);
+        assert_eq!(
+            spend.models,
+            [
+                ("provider/a".into(), 30.0),
+                ("provider/b".into(), 18.0),
+                ("provider/c".into(), 12.0)
+            ]
+        );
+        let data = Data {
+            credits: Some(c),
+            spend: Some(Ok(spend)),
+            why: String::new(),
+            ..Data::default()
+        };
+        for width in 12..=110 {
+            let mut plots = vec![];
+            let rows = tab_with_plots(&data, width, &palette(), &mut plots);
+            assert!(rows.iter().all(|row| tc::display_width(row) < width));
+            let text = rows.join(" ");
+            assert!(text.contains("$60.00") && text.contains("$30.00"));
+            if width >= 30 {
+                assert_eq!(plots.len(), 3);
+                for (plot, share) in plots.iter().zip(["50%", "30%", "20%"]) {
+                    assert!(rows[plot.y].contains(share));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_incomplete_log_never_becomes_a_total() {
+        let now = Utc::now();
+        let period = json!({"period":{"from":(now - chrono::Duration::days(1)).to_rfc3339(),
+            "to":(now + chrono::Duration::days(1)).to_rfc3339()}});
+        let request = json!({"timestamp":now.to_rfc3339(),"generationId":"first","aiModel":"provider/a","billedCost":1.0});
+        let page = json!({"requests":[request],"pagination":{"next":"cursor"}});
+        let mut repeated_cursor = page.clone();
+        repeated_cursor["requests"][0]["generationId"] = json!("second");
+        for last in [
+            Err("CLI failed"),
+            Ok(page.to_string()),
+            Ok(repeated_cursor.to_string()),
+            Ok(json!({"requests":[]}).to_string()),
+            Ok(json!({"requests":[{"cost":2}],"pagination":{"next":null}}).to_string()),
+        ] {
+            let mut responses = [Ok(period.to_string()), Ok(page.to_string()), last].into_iter();
+            let result = collect_spend("demo", |_| responses.next().unwrap());
+            assert!(result.is_err());
+        }
+        let data = Data {
+            spend: Some(Err(INCOMPLETE.into())),
+            ..Data::default()
+        };
+        let text = tab(&data, 90, &palette()).join(" ");
+        assert!(text.contains(INCOMPLETE) && !text.contains("Total spend"));
+    }
+
+    #[test]
+    fn zero_and_unknown_cycle_spend_are_distinct() {
+        let now = Utc::now().timestamp_millis();
+        let value = json!({"start":now-1000,"end":now+60000,"through":now,"models":{}});
+        let mut credits = parse_vercel_credits(&credits().to_string()).unwrap();
+        assert!(spend_from_reading(&value, "demo", &credits).is_err());
+        credits.pass = TokenPass::Inactive;
+        let spend = spend_from_reading(&value, "demo", &credits).unwrap();
+        let mut data = Data {
+            spend: Some(Ok(spend)),
+            ..Data::default()
+        };
+        let text = tab(&data, 80, &palette()).join(" ");
+        assert!(text.contains("$0.00") && !text.contains("SHARE OF SPEND"));
+        data.spend.as_mut().unwrap().as_mut().unwrap().end = Utc::now();
+        let text = tab(&data, 80, &palette()).join(" ");
+        assert!(!text.contains("$0.00") && text.contains("awaiting refresh"));
+        assert_eq!(billed(0.00001), "<$0.01");
+        assert!(parse_vercel_period(
+            r#"{"period":{"from":"2026-01-01T00:00:00Z","to":"2026-12-01T00:00:00Z"}}"#,
+            1768000000000
+        )
+        .is_none());
     }
 
     #[test]
