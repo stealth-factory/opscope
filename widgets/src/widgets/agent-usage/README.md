@@ -18,6 +18,7 @@ The agents this widget reads:
 - Perplexity
 - Devin
 - Droid (Factory)
+- Vercel AI Gateway
 
 ```
 ╺━ AGENT USAGE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸
@@ -1621,6 +1622,54 @@ window to pace against, so neither has a pace.
 | `perplexity_token_env` | `PERPLEXITY_SESSION_TOKEN` | the name of the environment variable to read the cookie from, only when `perplexity_token` is empty; `perplexity_token` wins when both are set |
 
 The credits request is the same one CodexBar makes for its Perplexity provider.
+
+### Vercel AI Gateway team credits and Token Pass
+
+Create an API key under **AI Gateway → API Keys** on the Vercel team you
+want to watch. Set `AI_GATEWAY_API_KEY` or press `,` and enter it in
+`vercel_api_key`. The setting takes precedence. To use a different
+environment variable, set `vercel_api_key_env`. Keep `config.json` private
+with `chmod 600`. The key can also authorize paid model requests.
+
+Discovery adds the `vercel` tab when a key is present. With a fixed agent
+list, include `vercel` in `agents`. Adding it to `exclude_agents` stops
+requests. The widget sends the key only to
+[GET /v1/credits](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#check-credit-balance)
+on `ai-gateway.vercel.sh`. The widget never calls the metered Custom
+Reporting endpoint.
+
+The balance and lifetime spend cover the entire team across keys and
+models. An active [Token Pass](https://vercel.com/docs/ai-gateway/token-pass)
+has a separate balance and reset time. The overview and Vercel tab show
+remaining credit as a percentage of the current cycle's grant. Extra
+credits can take the balance above that grant. The bar disappears then,
+or when the grant is zero or either amount is unknown. The tab still
+shows each available amount. The credits endpoint gives no cycle spend
+or per-model breakdown. These balances stay out of local token costs
+and utilization history.
+
+#### Optional billing cycle and model breakdown
+
+For the current cycle, sign in to a recent Vercel CLI and set
+`vercel_usage_team` to the **same team's slug or ID**. Leave it empty
+to disable CLI calls (the default). The Gateway key and the CLI session
+are independent. The credits response has no team ID to match, so check
+the team shown above the total. The widget hides the total if the CLI
+period ends at a different time from an active Token Pass.
+
+The Vercel detail tab uses [vercel billing usage](https://vercel.com/docs/cli/usage)
+for the period and [vercel ai-gateway requests list](https://vercel.com/docs/cli/ai-gateway#requests)
+for the team's requests through the displayed timestamp. It sums
+`billedCost` across keys and shows each model's share of that total.
+This measures Gateway request charges. Subscription fees and unused
+credits are separate. Vercel lists a [fee for reporting queries](https://vercel.com/docs/ai-gateway/pricing#custom-reporting)
+and does not list a query fee for these two CLI reads.
+
+The widget shares the aggregate for ten minutes. Raw logs, request IDs
+and pagination cursors stay out of the shared store. The CLI can look
+back 32 days. A rolling window, a missing page, a duplicate request or a
+scan taking over 30 seconds leaves the total unavailable. A complete log
+with no billed requests shows $0.00.
 
 ### Devin asks app.devin.ai with a bearer token and an organization
 

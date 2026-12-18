@@ -40,6 +40,7 @@ pub struct State {
     pub perplexity: crate::perplexity::Data,
     pub devin: crate::devin::Data,
     pub droid: crate::droid::Data,
+    pub vercel: crate::vercel::Data,
     pub installed: HashMap<String, Presence>,
     pub fetched: f64,
     pub err: String,
@@ -127,6 +128,9 @@ pub fn read_all(
     section(caches, "devin");
     let droid = crate::droid::read(caches, cfg, droid_shown);
     section(caches, "droid");
+    let vercel_shown = chosen_agents(&installed, cfg).iter().any(|name| name == "vercel");
+    let vercel = crate::vercel::read(caches, cfg, vercel_shown);
+    section(caches, "vercel");
     let mut state = State {
         claude,
         codex,
@@ -138,6 +142,7 @@ pub fn read_all(
         perplexity,
         devin,
         droid,
+        vercel,
         installed,
         fetched: 0.0,
         err: String::new(),
@@ -665,6 +670,7 @@ fn quiet_of(name: &str, s: &State) -> (String, bool) {
         "perplexity" => crate::perplexity::why_no_lane(&s.perplexity),
         "devin" => crate::devin::why_no_lane(&s.devin),
         "droid" => crate::droid::why_no_lane(&s.droid),
+        "vercel" => return crate::vercel::summary(&s.vercel),
         _ => String::new(),
     };
     let warn = quiet_is_actionable(&note);
@@ -684,7 +690,7 @@ fn quiet_is_actionable(note: &str) -> bool {
     note != "no 5-hour limit (Ultra)"
 }
 
-fn quiet_from(quiet: &[(String, String)], s: &State, w: usize, p: &Palette) -> Vec<String> {
+fn quiet_from(quiet: &[(String, String)], s: &State, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>) -> Vec<String> {
     let said: Vec<(String, String, bool)> = quiet
         .iter()
         .map(|(heading, id)| {
@@ -692,7 +698,7 @@ fn quiet_from(quiet: &[(String, String)], s: &State, w: usize, p: &Palette) -> V
             (heading.clone(), note, warn)
         })
         .collect();
-    quiet_block(&said, s, w, p)
+    quiet_block(&said, s, w, p, plots)
 }
 
 /// The reset line under an account on `[+]`, when the inventory was read and the
@@ -724,7 +730,7 @@ fn push_reset_summary(rows: &mut Vec<String>, heading: &str, s: &State, w: usize
 /// Split out from summary_tab because the State it needs cannot be built
 /// from another module - every agent's Data keeps its fields private - so
 /// this is the only shape the ordering is testable in.
-fn quiet_block(said: &[(String, String, bool)], s: &State, w: usize, p: &Palette) -> Vec<String> {
+fn quiet_block(said: &[(String, String, bool)], s: &State, w: usize, p: &Palette, plots: &mut Vec<tc::Plot>) -> Vec<String> {
     let mut rows = Vec::new();
     let mut unexplained: Vec<&str> = Vec::new();
     for (name, note, warn) in said {
@@ -739,11 +745,14 @@ fn quiet_block(said: &[(String, String, bool)], s: &State, w: usize, p: &Palette
             p.dim.as_str()
         };
         rows.extend(
-            wrap_text(note, w.saturating_sub(5).max(20))
+            tc::wrap_words(note, w.saturating_sub(5).max(1))
                 .into_iter()
                 .map(|l| tc::seg(&[(tone, format!("   {}", l))], w - 1)),
         );
         push_reset_summary(&mut rows, name, s, w, p);
+        if name == "VERCEL" {
+            crate::vercel::push_meter(&mut rows, plots, &s.vercel, w, p);
+        }
         rows.push(String::new());
     }
     if !unexplained.is_empty() {
@@ -842,7 +851,7 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
         }
     }
     if groups.is_empty() {
-        let rows = quiet_from(&quiet, s, w, p);
+        let rows = quiet_from(&quiet, s, w, p, plots);
         if rows.is_empty() {
             return no_local("No agent is publishing a quota right now.", "", w, p);
         }
@@ -1149,7 +1158,7 @@ fn summary_with_plots(s: &State, w: usize, p: &Palette, names: &[&str], plots: &
     }
     if !quiet.is_empty() {
         rows.push(String::new());
-        rows.extend(quiet_from(&quiet, s, w, p));
+        tc::append_plot_rows(&mut rows, plots, |local| quiet_from(&quiet, s, w, p, local));
     }
     rows
 }
@@ -1286,6 +1295,7 @@ fn tab_rows(name: &str, s: &State, w: usize, h: usize, cfg: &Config, p: &Palette
         "perplexity" => crate::perplexity::tab_with_plots(&s.perplexity, w, h, cfg, p, plots),
         "devin" => crate::devin::tab_with_plots(&s.devin, w, h, cfg, p, plots),
         "droid" => crate::droid::tab_with_plots(&s.droid, w, h, cfg, p, plots),
+        "vercel" => crate::vercel::tab_with_plots(&s.vercel, w, p, plots),
         other => unknown(other, &s.installed, w, p),
     }
 }
@@ -1566,7 +1576,7 @@ mod tests {
             "no quota - it publishes none to any server.".to_string(),
             true,
         )];
-        let rows = plain(&quiet_block(&said, &State::default(), 90, &p));
+        let rows = plain(&quiet_block(&said, &State::default(), 90, &p, &mut Vec::new()));
         let head = rows
             .iter()
             .position(|r| r.contains("ANTIGRAVITY"))
@@ -1602,7 +1612,7 @@ mod tests {
             ),
             ("COPILOT".into(), String::new(), false),
         ];
-        let rows = plain(&quiet_block(&said, &State::default(), 90, &p));
+        let rows = plain(&quiet_block(&said, &State::default(), 90, &p, &mut Vec::new()));
         let roll = rows
             .iter()
             .find(|r| r.contains("No quota published by"))

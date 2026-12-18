@@ -18,6 +18,115 @@
 
 use crate::iso_epoch;
 
+pub fn parse_vercel_period(text: &str, now_ms: i64) -> Option<(i64, i64)> {
+    let body: serde_json::Value = serde_json::from_str(text).ok()?;
+    let bound = |field: &str| {
+        chrono::DateTime::parse_from_rfc3339(body["period"][field].as_str()?)
+            .ok().map(|t| t.timestamp_millis())
+    };
+    let (start, end) = (bound("from")?, bound("to")?);
+    // A rolling lookback (e.g. Hobby) ends at query time. It is not a cycle.
+    (start < now_ms && now_ms < end && end - start <= 32 * 86_400_000).then_some((start, end))
+}
+
+#[derive(Default)]
+pub struct VercelRequests {
+    seen: std::collections::HashSet<String>,
+    pub models: std::collections::BTreeMap<String, f64>,
+}
+
+/// Only a complete traversal can publish these sums. Drop the accumulator on
+/// any bad page, including a missing pagination field or repeated generation.
+pub fn parse_vercel_page(
+    text: &str,
+    start: i64,
+    through: i64,
+    requests: &mut VercelRequests,
+) -> Result<Option<String>, ()> {
+    let page: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+    if page.get("error").is_some() || page.get("warnings").is_some() {
+        return Err(());
+    }
+    let rows = page["requests"].as_array().ok_or(())?;
+    for row in rows {
+        let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().ok_or(())?)
+            .map_err(|_| ())?.timestamp_millis();
+        let id = row["generationId"].as_str().ok_or(())?;
+        if !(start..=through).contains(&at) || id.is_empty() || !requests.seen.insert(id.into()) {
+            return Err(());
+        }
+        let cost = row["billedCost"].as_f64().ok_or(())?;
+        if cost < 0.0 || !cost.is_finite() {
+            return Err(());
+        }
+        if cost > 0.0 {
+            let model = row["aiModel"].as_str().ok_or(())?;
+            if model.trim().is_empty() || model.chars().any(char::is_control) {
+                return Err(());
+            }
+            *requests.models.entry(model.to_owned()).or_default() += cost;
+        }
+    }
+    match page["pagination"].get("next") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(token)) if !rows.is_empty() && !token.is_empty()
+            && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            Ok(Some(token.clone())),
+        _ => Err(()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VercelCredits {
+    pub balance: String,
+    pub total_used: String,
+    pub pass: TokenPass,
+}
+
+#[derive(Clone, Debug)]
+pub enum TokenPass {
+    Inactive,
+    Unreported,
+    Active {
+        granted: Option<String>,
+        remaining: Option<String>,
+        resets_at: chrono::DateTime<chrono::FixedOffset>,
+    },
+}
+
+/// Keep Vercel's decimal precision, including balances smaller than a cent.
+pub fn parse_vercel_credits(text: &str) -> Option<VercelCredits> {
+    fn amount(value: &serde_json::Value, signed: bool) -> Option<String> {
+        let raw = value.as_str()?;
+        let unsigned = if signed { raw.strip_prefix('-').unwrap_or(raw) } else { raw };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid = match unsigned.split_once('.') {
+            Some((units, fraction)) => digits(units) && digits(fraction),
+            None => digits(unsigned),
+        };
+        valid.then(|| raw.to_owned())
+    }
+    fn nullable(value: &serde_json::Value) -> Option<Option<String>> {
+        if value.is_null() { Some(None) } else { amount(value, false).map(Some) }
+    }
+
+    let data: serde_json::Value = serde_json::from_str(text).ok()?;
+    let pass = match data.get("token_pass") {
+        None => TokenPass::Unreported,
+        Some(serde_json::Value::Null) => TokenPass::Inactive,
+        Some(pass) => TokenPass::Active {
+            granted: nullable(pass.get("granted")?)?,
+            remaining: nullable(pass.get("remaining")?)?,
+            resets_at: chrono::DateTime::parse_from_rfc3339(pass.get("resets_at")?.as_str()?).ok()?,
+        },
+    };
+    Some(VercelCredits {
+        balance: amount(&data["balance"], true)?,
+        total_used: amount(&data["total_used"], false)?,
+        pass,
+    })
+}
+
 /// Derive the dashboard cookie from the same Cursor token used for quota.
 /// Decoding only selects the subject; Cursor validates the token on receipt.
 pub fn parse_cursor_cookie(token: &str, now: f64) -> Option<String> {
@@ -2270,6 +2379,39 @@ mod tests {
         ],
         "total_usage_cents": 2750
     }"#;
+
+    #[test]
+    fn vercel_distinguishes_an_inactive_pass_from_an_older_response() {
+        let old = parse_vercel_credits(r#"{"balance":"-0.005","total_used":"19.1"}"#).unwrap();
+        assert_eq!(old.balance, "-0.005");
+        assert!(matches!(old.pass, TokenPass::Unreported));
+        let none = parse_vercel_credits(r#"{"balance":"0","total_used":"0","token_pass":null}"#).unwrap();
+        assert!(matches!(none.pass, TokenPass::Inactive));
+    }
+
+    #[test]
+    fn vercel_rejects_invalid_money_and_broken_passes() {
+        let good = serde_json::json!({
+            "balance": "8.30", "total_used": "99",
+            "token_pass": {"granted": "30", "remaining": "0", "resets_at": "2027-01-05T15:20:00Z"}
+        });
+        assert!(parse_vercel_credits(&good.to_string()).is_some());
+        for (path, invalid) in [
+            ("/balance", serde_json::json!(null)),
+            ("/balance", serde_json::json!("NaN")),
+            ("/balance", serde_json::json!("1e4")),
+            ("/total_used", serde_json::json!("-10")),
+            ("/total_used", serde_json::json!("12.")),
+            ("/token_pass/remaining", serde_json::json!(0)),
+            ("/token_pass/granted", serde_json::json!("-2")),
+            ("/token_pass/resets_at", serde_json::json!("tomorrow")),
+        ] {
+            let mut data = good.clone();
+            *data.pointer_mut(path).unwrap() = invalid;
+            assert!(parse_vercel_credits(&data.to_string()).is_none(), "{path}");
+        }
+        assert!(parse_vercel_credits(r#"{"balance":"2"}"#).is_none());
+    }
 
     #[test]
     fn perplexity_plan_is_the_session_tier_and_any_status_not_active() {
