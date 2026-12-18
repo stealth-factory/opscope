@@ -3,6 +3,21 @@
 Every release, and what changed in it. Generated from the commit subjects,
 which is why they are worth writing carefully.
 
+## [2.18.0] - 2026-12-18
+
+### Bug Fixes
+
+- **agent-usage**: Show available credit and monthly additional usage separately (#699)
+
+### Features
+
+- **core**: Draw sparse canvases with Kitty pixels and a Braille fallback (#693)
+- **agent-usage**: Show Vercel AI Gateway credits and Token Pass (#698)
+
+### Tests
+
+- Drive widget interactions on a headless terminal (#694)
+
 ## [2.17.0] - 2026-11-28
 
 ### Bug Fixes
