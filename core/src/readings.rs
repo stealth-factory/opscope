@@ -1877,18 +1877,20 @@ mod tests {
         assert!(matches!(cache.store.as_mut().unwrap().claim("k", None, now()), Ok(Got::Mine)));
         // The store only writes a renew once less than half the lease
         // remains. A fresh lease would be a read, and a read does not
-        // meet the lock.
+        // meet the lock. Keep the remaining lease well past the two
+        // `BUSY` waits so a slow runner does not let it expire before
+        // `renew_all_result` checks `expires_at > now`.
         let prep = rusqlite::Connection::open(&path).unwrap();
-        prep.execute("UPDATE leases SET expires_at = ?1 WHERE key = 'k'", [now() + 1.0]).unwrap();
+        prep.execute("UPDATE leases SET expires_at = ?1 WHERE key = 'k'", [now() + 30.0]).unwrap();
         drop(prep);
         let mut hold = rusqlite::Connection::open(&path).unwrap();
         let tx = hold
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        assert_eq!(renew_result(&mut cache, "k", 30.0), Renewed::Busy);
-        assert_eq!(renew_all_result(&mut cache, "k", 30.0), Renewed::Busy);
+        assert_eq!(renew_result(&mut cache, "k", 120.0), Renewed::Busy);
+        assert_eq!(renew_all_result(&mut cache, "k", 120.0), Renewed::Busy);
         drop(tx);
-        assert_eq!(renew_result(&mut cache, "k", 30.0), Renewed::Extended);
+        assert_eq!(renew_result(&mut cache, "k", 120.0), Renewed::Extended);
     }
 
     /// A renew that only finds the lease still held did not lengthen it.
